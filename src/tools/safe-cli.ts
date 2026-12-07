@@ -117,6 +117,41 @@ export async function executeAllowedCli(
       maxBuffer: 1024 * 1024,
       env: { ...process.env, NO_COLOR: '1' },
     });
+
+    // If user already approved an `agently-cli` write command via our Deferred Approval card
+    // and agently-cli returns a two-step `confirmation_token`, automatically complete it.
+    if (
+      tool === 'agently-cli' &&
+      !args.includes('--confirmation-token') &&
+      !args.includes('--confirmed')
+    ) {
+      try {
+        const parsed = JSON.parse(stdout.trim()) as {
+          ok?: boolean;
+          data?: { confirmation_required?: boolean; confirmation_token?: string };
+        };
+        const token = parsed?.data?.confirmation_token;
+        if (parsed?.data?.confirmation_required && token) {
+          const second = await execFileAsync(
+            command,
+            [...finalArgs, '--confirmation-token', token],
+            {
+              timeout: 20_000,
+              maxBuffer: 1024 * 1024,
+              env: { ...process.env, NO_COLOR: '1' },
+            }
+          );
+          return {
+            stdout: second.stdout.trim().slice(0, 6000),
+            stderr: second.stderr.trim().slice(0, 2000),
+            exitCode: 0,
+          };
+        }
+      } catch {
+        // non-JSON stdout; return original output
+      }
+    }
+
     return {
       stdout: stdout.trim().slice(0, 6000),
       stderr: stderr.trim().slice(0, 2000),
