@@ -80,6 +80,8 @@ async function main() {
   const timerDaemon = new TimerDaemon(db, wakeInbox);
   timerDaemon.registerSystemDigests(config.sources);
 
+  const pullScheduler = new PullConnectorScheduler(config, db, wakeInbox);
+
   const httpIngest = new HttpIngestServer(
     {
       host: config.env.INGEST_HOST,
@@ -94,10 +96,9 @@ async function main() {
     wakeInbox,
     wechat,
     router,
-    harness
+    harness,
+    pullScheduler
   );
-
-  const pullScheduler = new PullConnectorScheduler(config, db, wakeInbox);
 
   // Start all components
   await httpIngest.start();

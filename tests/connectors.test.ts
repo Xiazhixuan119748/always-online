@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { extractExpressInfo } from '../src/connectors/pull/express.js';
+import { extractReadableEmailBody } from '../src/connectors/pull/imap.js';
 import { parseIcsEvents } from '../src/connectors/pull/caldav.js';
 import { AgentDatabase } from '../src/db/index.js';
 import { MemoryStore } from '../src/core/memory.js';
@@ -38,6 +39,20 @@ describe('Connectors, Express Extractor, CalDAV Parser & Web/Ingest APIs', () =>
     assert.equal(info.trackingNumbers.length, 2);
     assert.deepEqual(info.trackingNumbers[0], { carrier: '顺丰', number: 'SF1234567890123' });
     assert.deepEqual(info.trackingNumbers[1], { carrier: '京东', number: 'JDVA0011223344' });
+  });
+
+  it('extracts readable plain text from raw MIME/HTML email source', () => {
+    const raw = [
+      'From: billing@example.com',
+      'Subject: 账单提醒',
+      'Content-Type: text/html; charset=utf-8',
+      '',
+      '<html><body><style>.x{color:red}</style><p>您好，您的验证码是 <b>482910</b>。</p></body></html>',
+    ].join('\r\n');
+    const clean = extractReadableEmailBody(raw);
+    assert.match(clean, /482910/);
+    assert.ok(!clean.includes('<html>'));
+    assert.ok(!clean.includes('color:red'));
   });
 
   it('parses RFC 5545 ICS calendar events accurately', () => {

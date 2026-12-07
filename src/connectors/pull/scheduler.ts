@@ -16,6 +16,7 @@ const log = createLogger('pull-scheduler');
  */
 export class PullConnectorScheduler {
   private intervals: NodeJS.Timeout[] = [];
+  private imapInterval: NodeJS.Timeout | null = null;
   private customConnectors: PullConnector[] = [];
 
   constructor(
@@ -58,16 +59,7 @@ export class PullConnectorScheduler {
     }
 
     if (imap.enabled) {
-      const run = async () => {
-        const added = await pollImapEmails(this.config.env, imap, this.db);
-        if (added > 0) {
-          log.info(`IMAP pulled ${added} new email(s)`);
-          this.onNewEvents();
-        }
-      };
-      void run();
-      this.intervals.push(setInterval(() => void run(), imap.intervalMinutes * 60_000));
-      log.info(`IMAP connector scheduled every ${imap.intervalMinutes}m`);
+      this.startOrRestartImap(imap.intervalMinutes);
     }
 
     if (calendar.enabled && calendar.feeds.length > 0) {
@@ -97,7 +89,35 @@ export class PullConnectorScheduler {
     }
   }
 
+  /**
+   * Dynamically starts or restarts periodic IMAP polling immediately after a user connects
+   * QQ/163/custom email in the Web UI — zero server restart required.
+   */
+  startOrRestartImap(intervalMinutes = 5) {
+    this.stopImap();
+    const imapCfg = this.config.sources.connectors.imap;
+    const run = async () => {
+      const added = await pollImapEmails(imapCfg, this.db);
+      if (added > 0) {
+        log.info(`IMAP pulled ${added} new email(s)`);
+        this.onNewEvents();
+      }
+    };
+    void run();
+    this.imapInterval = setInterval(() => void run(), intervalMinutes * 60_000);
+    log.info(`IMAP email watcher active (polling every ${intervalMinutes}m)`);
+  }
+
+  stopImap() {
+    if (this.imapInterval) {
+      clearInterval(this.imapInterval);
+      this.imapInterval = null;
+      log.info('IMAP email watcher stopped');
+    }
+  }
+
   stop() {
+    this.stopImap();
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
     log.info('PullConnectorScheduler stopped');
