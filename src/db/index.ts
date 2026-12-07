@@ -32,6 +32,7 @@ export interface InboxEvent {
   sender: string | null;
   url: string | null;
   raw_meta: string | null;
+  session_id?: string | null;
   occurred_at: string;
   priority: EventPriority | null;
   score: number | null;
@@ -51,6 +52,7 @@ export interface NewInboxEvent {
   sender?: string;
   url?: string;
   rawMeta?: Record<string, unknown>;
+  sessionId?: string;
   occurredAt?: string;
   priority?: EventPriority;
 }
@@ -89,6 +91,7 @@ export interface OutboxRow {
   title: string;
   body: string;
   card_meta: string | null;
+  session_id?: string | null;
   status: 'pending' | 'sent' | 'failed';
   error: string | null;
   created_at: string;
@@ -247,7 +250,27 @@ export class AgentDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_feedback_outbox ON feedback(outbox_id);
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
     `);
+
+    // Safe additive migrations for existing databases
+    try {
+      this.db.exec(`ALTER TABLE event_inbox ADD COLUMN session_id TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE outbox ADD COLUMN session_id TEXT;`);
+    } catch {
+      // column already exists
+    }
   }
 
   /**
@@ -260,8 +283,8 @@ export class AgentDatabase {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO event_inbox (
         id, idempotency_key, source_type, source_id, title, content,
-        sender, url, raw_meta, occurred_at, priority, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        sender, url, raw_meta, session_id, occurred_at, priority, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
     `);
     const res = stmt.run(
       id,
@@ -273,6 +296,7 @@ export class AgentDatabase {
       event.sender ?? null,
       event.url ?? null,
       event.rawMeta ? JSON.stringify(event.rawMeta) : null,
+      event.sessionId ?? null,
       event.occurredAt ?? now,
       event.priority ?? null,
       now,
@@ -570,6 +594,48 @@ export class AgentDatabase {
     return row ?? null;
   }
 
+  // === Chat Sessions ===
+  createSession(title = '新对话'): { id: string; title: string; created_at: string; updated_at: string } {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+      .run(id, title, now, now);
+    return { id, title, created_at: now, updated_at: now };
+  }
+
+  listSessions(limit = 40): Array<{ id: string; title: string; created_at: string; updated_at: string }> {
+    return this.db
+      .prepare(`SELECT id, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as Array<{ id: string; title: string; created_at: string; updated_at: string }>;
+  }
+
+  touchSession(id: string, firstMessageTitle?: string) {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(`SELECT title FROM sessions WHERE id = ?`)
+      .get(id) as { title: string } | undefined;
+    if (!existing) {
+      const title = firstMessageTitle ? firstMessageTitle.slice(0, 24) : '新对话';
+      this.db
+        .prepare(`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+        .run(id, title, now, now);
+      return;
+    }
+    if (existing.title === '新对话' && firstMessageTitle) {
+      this.db
+        .prepare(`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`)
+        .run(firstMessageTitle.slice(0, 24), now, id);
+    } else {
+      this.db.prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`).run(now, id);
+    }
+  }
+
+  deleteSession(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
   // === Timers ===
   upsertTimer(params: {
     name: string;
@@ -681,6 +747,7 @@ export class AgentDatabase {
   enqueueOutbox(params: {
     channel?: string;
     chatId?: string;
+    sessionId?: string;
     urgency: 'immediate' | 'batch';
     title: string;
     body: string;
@@ -690,13 +757,14 @@ export class AgentDatabase {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO outbox (id, channel, chat_id, urgency, title, body, card_meta, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         id,
         params.channel ?? 'feishu',
         params.chatId ?? null,
+        params.sessionId ?? null,
         params.urgency,
         params.title,
         params.body,

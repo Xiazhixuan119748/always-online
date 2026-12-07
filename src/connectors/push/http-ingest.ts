@@ -198,18 +198,42 @@ export class HttpIngestServer {
         return;
       }
 
+      // === Chat Sessions CRUD ===
+      if (req.method === 'GET' && pathname === '/api/v1/sessions') {
+        this.sendJson(res, 200, { sessions: this.db.listSessions(40) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/sessions') {
+        const body = (await this.readJsonBody(req)) as { title?: string };
+        const title = String(body.title ?? '').trim() || '新对话';
+        const session = this.db.createSession(title);
+        this.sendJson(res, 201, { ok: true, session });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/v1/sessions/')) {
+        const id = decodeURIComponent(pathname.slice('/api/v1/sessions/'.length));
+        const ok = this.db.deleteSession(id);
+        this.sendJson(res, 200, { ok });
+        return;
+      }
+
       // === Clean Chat History for User UI ===
       if (req.method === 'GET' && pathname === '/api/v1/chat-history') {
-        const inbox = this.db.listAllInboxEvents(60);
-        const outbox = this.db.listRecentOutbox(60);
+        const sessionId = url.searchParams.get('sessionId') || 'main';
+        const isMain = sessionId === 'main';
+        const inbox = this.db.listAllInboxEvents(120);
+        const outbox = this.db.listRecentOutbox(120);
         const approvals = new Map(this.db.listApprovals(30).map((a) => [a.id, a.status]));
         const fbMap = this.db.listFeedbackMap();
 
         const userMsgs = inbox
-          .filter((e) =>
-            ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
-              e.source_type
-            )
+          .filter(
+            (e) =>
+              ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
+                e.source_type
+              ) && (isMain ? !e.session_id : e.session_id === sessionId)
           )
           .map((e) => ({
             id: `u:${e.id}`,
@@ -220,7 +244,11 @@ export class HttpIngestServer {
           }));
 
         const agentMsgs = outbox
-          .filter((o) => !o.title.includes('Watchdog'))
+          .filter(
+            (o) =>
+              !o.title.includes('Watchdog') &&
+              (isMain ? !o.session_id : o.session_id === sessionId)
+          )
           .map((o) => {
             const meta = o.card_meta ? (JSON.parse(o.card_meta) as Record<string, unknown>) : {};
             const approvalId = meta.approvalId ? String(meta.approvalId) : undefined;
@@ -251,6 +279,7 @@ export class HttpIngestServer {
               'timer_fired',
               'approval_callback',
             ].includes(e.source_type) &&
+            (isMain ? !e.session_id : e.session_id === sessionId) &&
             (e.status === 'pending' || e.status === 'processing')
         ).length;
 
@@ -260,6 +289,7 @@ export class HttpIngestServer {
           usageToday: this.db.getUsageSummaryToday(),
           feedbackStats: this.db.getFeedbackStats(),
           pendingCount,
+          sessionId,
           messages,
         });
         return;
@@ -267,8 +297,9 @@ export class HttpIngestServer {
 
       // === SSE Streaming Chat Endpoint ===
       if (req.method === 'POST' && pathname === '/api/v1/chat/stream') {
-        const body = (await this.readJsonBody(req)) as { text?: string };
+        const body = (await this.readJsonBody(req)) as { text?: string; sessionId?: string };
         const text = String(body.text ?? '').trim();
+        const sessionId = body.sessionId && body.sessionId !== 'main' ? String(body.sessionId) : undefined;
         if (!text) return this.sendJson(res, 400, { error: 'text is required' });
         if (!this.harness) return this.sendJson(res, 503, { error: 'Harness unavailable' });
 
@@ -284,7 +315,7 @@ export class HttpIngestServer {
           }
         };
 
-        await this.harness.streamWebChat(text, emit);
+        await this.harness.streamWebChat(text, emit, sessionId);
         if (!res.writableEnded) res.end();
         return;
       }
@@ -693,9 +724,11 @@ export class HttpIngestServer {
 
       // === Web Chat ===
       if (req.method === 'POST' && pathname === '/api/v1/chat') {
-        const body = (await this.readJsonBody(req)) as { text?: string };
+        const body = (await this.readJsonBody(req)) as { text?: string; sessionId?: string };
         const text = String(body.text ?? '').trim();
+        const sessionId = body.sessionId && body.sessionId !== 'main' ? String(body.sessionId) : undefined;
         if (!text) return this.sendJson(res, 400, { error: 'text is required' });
+        if (sessionId) this.db.touchSession(sessionId, text);
 
         const resEnq = this.db.enqueueEvent({
           idempotencyKey: `web:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`,
@@ -705,6 +738,7 @@ export class HttpIngestServer {
           content: text,
           sender: 'web_user',
           rawMeta: { channel: 'feishu' },
+          sessionId,
         });
         this.onEventEnqueued();
         this.sendJson(res, 201, { ok: true, eventId: resEnq.id });
