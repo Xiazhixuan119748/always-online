@@ -161,23 +161,48 @@ export async function pollAgentMailInbox(db: AgentDatabase): Promise<number> {
 
     let items: Array<Record<string, unknown>> = [];
     const trimmed = stdout.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      const parsed = JSON.parse(trimmed) as unknown;
+    // Strip trailing CLI hint lines (e.g. "tip: agently-cli message +read --id ...")
+    const jsonStart = trimmed.search(/[{[]/);
+    const jsonEnd = Math.max(trimmed.lastIndexOf('}'), trimmed.lastIndexOf(']'));
+    if (jsonStart >= 0 && jsonEnd > jsonStart) {
+      const parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1)) as unknown;
       if (Array.isArray(parsed)) {
         items = parsed as Array<Record<string, unknown>>;
       } else if (parsed && typeof parsed === 'object') {
         const obj = parsed as Record<string, unknown>;
-        const arr = obj.messages ?? obj.items ?? obj.data ?? [];
+        const dataField = obj.data;
+        const nested =
+          dataField && typeof dataField === 'object' && !Array.isArray(dataField)
+            ? (dataField as Record<string, unknown>)
+            : null;
+        const arr =
+          obj.messages ??
+          obj.items ??
+          (Array.isArray(dataField) ? dataField : undefined) ??
+          nested?.data ??
+          nested?.messages ??
+          nested?.items ??
+          [];
         if (Array.isArray(arr)) items = arr as Array<Record<string, unknown>>;
       }
     }
 
     for (const msg of items) {
-      const id = String(msg.id ?? msg.msg_id ?? msg.messageId ?? '');
+      const id = String(msg.message_id ?? msg.id ?? msg.msg_id ?? msg.messageId ?? '');
       const subject = String(msg.subject ?? msg.title ?? '(无主题)');
-      const sender = String(msg.from ?? msg.sender ?? 'unknown');
+      let sender = 'unknown';
+      const rawFrom = msg.from ?? msg.sender;
+      if (typeof rawFrom === 'string' && rawFrom.trim()) {
+        sender = rawFrom.trim();
+      } else if (rawFrom && typeof rawFrom === 'object') {
+        const f = rawFrom as { name?: unknown; email?: unknown };
+        const name = typeof f.name === 'string' ? f.name.trim() : '';
+        const email = typeof f.email === 'string' ? f.email.trim() : '';
+        sender = name && email && name !== email ? `${name} <${email}>` : email || name || 'unknown';
+      }
       const snippet = String(msg.snippet ?? msg.body ?? msg.preview ?? subject);
-      const date = typeof msg.date === 'string' ? msg.date : new Date().toISOString();
+      const rawDate = msg.created_at ?? msg.date;
+      const date = typeof rawDate === 'string' ? rawDate : new Date().toISOString();
       if (!id) continue;
 
       const enq = db.enqueueEvent({
