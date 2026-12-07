@@ -1,0 +1,126 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export type AllowedCliTool = 'douyin-open-cli' | 'lark-cli';
+
+const WRITE_KEYWORDS = new Set([
+  'publish',
+  'post',
+  'send',
+  'create',
+  'delete',
+  'del',
+  'remove',
+  'rm',
+  'update',
+  'edit',
+  'reply',
+  'comment',
+  'logout',
+  'revoke',
+  'write',
+  'set',
+  'upload',
+  'add',
+  'modify',
+]);
+
+export interface SafeCliClassification {
+  allowed: boolean;
+  isWrite: boolean;
+  reason: string;
+}
+
+/**
+ * Classifies a CLI invocation against strict binary allowlist and read/write policy.
+ * - Only `douyin-open-cli` and `lark-cli` are permitted.
+ * - Read-only commands execute in `auto` mode.
+ * - Mutating/write commands MUST go through Deferred Tool Call approval.
+ */
+export function classifyCliCommand(tool: string, args: string[]): SafeCliClassification {
+  if (tool !== 'douyin-open-cli' && tool !== 'lark-cli') {
+    return {
+      allowed: false,
+      isWrite: true,
+      reason: `工具 "${tool}" 不在安全白名单中（仅允许 douyin-open-cli / lark-cli）`,
+    };
+  }
+
+  for (const arg of args) {
+    if (/[;&|`$<>]/.test(arg)) {
+      return {
+        allowed: false,
+        isWrite: true,
+        reason: `参数包含不允许的 Shell 控制字符: ${arg}`,
+      };
+    }
+  }
+
+  const normalized = args.map((a) => a.toLowerCase().trim());
+  const hitWrite = normalized.find((token) =>
+    WRITE_KEYWORDS.has(token) ||
+    token.startsWith('--delete') ||
+    token.startsWith('--force') ||
+    token.startsWith('--publish')
+  );
+
+  if (hitWrite) {
+    return {
+      allowed: true,
+      isWrite: true,
+      reason: `检测到写入/变更操作 "${hitWrite}"，需用户审批后执行`,
+    };
+  }
+
+  return {
+    allowed: true,
+    isWrite: false,
+    reason: '只读查询命令，自动放行',
+  };
+}
+
+export async function executeAllowedCli(
+  tool: AllowedCliTool,
+  args: string[]
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  let command: string;
+  let finalArgs: string[];
+
+  if (tool === 'douyin-open-cli') {
+    const localBin = path.join(os.homedir(), '.local', 'bin', 'douyin-open-cli');
+    if (!fs.existsSync(localBin)) {
+      throw new Error('本机尚未安装 ~/.local/bin/douyin-open-cli');
+    }
+    command = localBin;
+    finalArgs = args;
+  } else {
+    // lark-cli via npx (or global binary if installed)
+    command = 'npx';
+    finalArgs = ['-y', '@larksuite/cli', ...args];
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(command, finalArgs, {
+      timeout: 20_000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    return {
+      stdout: stdout.trim().slice(0, 6000),
+      stderr: stderr.trim().slice(0, 2000),
+      exitCode: 0,
+    };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; code?: number; message?: string };
+    return {
+      stdout: String(e.stdout ?? '').trim().slice(0, 4000),
+      stderr: String(e.stderr ?? e.message ?? 'CLI execution failed').trim().slice(0, 2000),
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+    };
+  }
+}

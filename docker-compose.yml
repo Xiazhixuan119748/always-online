@@ -1,0 +1,14 @@
+services:
+  always-on-agent:
+    build: .
+    container_name: always-on-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${INGEST_PORT:-3789}:3789"
+    volumes:
+      - ./data:/app/data
+      - ./memory:/app/memory
+      - ./skills:/app/skills
+      - ./config:/app/config

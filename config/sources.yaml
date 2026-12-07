@@ -1,0 +1,42 @@
+quietHours:
+  enabled: true
+  start: 23:00
+  end: 08:00
+  timezone: Asia/Shanghai
+digests:
+  morning:
+    enabled: true
+    cron: 30 8 * * *
+    title: 早间信息简报
+  evening:
+    enabled: false
+    cron: 0 20 * * *
+    title: 晚间重点回顾
+connectors:
+  rss:
+    enabled: true
+    intervalMinutes: 30
+    feeds:
+      - id: hn-frontpage
+        name: Hacker News
+        url: https://hnrss.org/frontpage?points=100
+      - id: simon-willison
+        name: Simon Willison AI Blog
+        url: https://simonwillison.net/atom/everything/
+  github:
+    enabled: false
+    intervalMinutes: 60
+    watchReleases:
+      - anthropics/claude-code
+      - anthropics/skills
+    watchNotifications: false
+  imap:
+    enabled: false
+    intervalMinutes: 15
+    mailbox: INBOX
+    maxFetch: 20
+  calendar:
+    enabled: false
+    intervalMinutes: 10
+    feeds: []
+mcpServers: []

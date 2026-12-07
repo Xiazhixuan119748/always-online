@@ -1,0 +1,819 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+export type EventSourceType =
+  | 'feishu_message'
+  | 'wechat_message'
+  | 'telegram_message'
+  | 'web_message'
+  | 'approval_callback'
+  | 'timer_fired'
+  | 'rss'
+  | 'github'
+  | 'email'
+  | 'sms'
+  | 'calendar'
+  | 'express'
+  | 'im_bridge'
+  | 'custom';
+
+export type EventPriority = 'P0' | 'P1' | 'P2';
+export type EventStatus = 'pending' | 'processing' | 'triaged' | 'done' | 'failed';
+
+export interface InboxEvent {
+  id: string;
+  idempotency_key: string;
+  source_type: EventSourceType;
+  source_id: string;
+  title: string;
+  content: string;
+  sender: string | null;
+  url: string | null;
+  raw_meta: string | null;
+  occurred_at: string;
+  priority: EventPriority | null;
+  score: number | null;
+  triage_reason: string | null;
+  status: EventStatus;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewInboxEvent {
+  idempotencyKey: string;
+  sourceType: EventSourceType;
+  sourceId: string;
+  title: string;
+  content: string;
+  sender?: string;
+  url?: string;
+  rawMeta?: Record<string, unknown>;
+  occurredAt?: string;
+  priority?: EventPriority;
+}
+
+export interface TimerRow {
+  id: string;
+  name: string;
+  kind: 'cron' | 'once';
+  cron_expr: string | null;
+  fire_at: string;
+  payload: string;
+  enabled: number;
+  created_by: 'system' | 'agent';
+  last_fired_at: string | null;
+  created_at: string;
+}
+
+export interface PendingApprovalRow {
+  id: string;
+  run_id: string;
+  chat_id: string | null;
+  tool_name: string;
+  tool_args: string;
+  reason: string;
+  context_snapshot: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface OutboxRow {
+  id: string;
+  channel: string;
+  chat_id: string | null;
+  urgency: 'immediate' | 'batch';
+  title: string;
+  body: string;
+  card_meta: string | null;
+  status: 'pending' | 'sent' | 'failed';
+  error: string | null;
+  created_at: string;
+  sent_at: string | null;
+}
+
+export interface ConnectorHealthRow {
+  connector_id: string;
+  consecutive_failures: number;
+  last_success_at: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+/**
+ * Persistent SQLite store implementing Anthropic's 5 Always-On Agent primitives:
+ * 1. event_inbox        (durable, idempotent ingress queue)
+ * 2. timers             (cron + agent self-set wakeups)
+ * 3. pending_approvals  (deferred tool calls — suspend & sleep until approved)
+ * 4. outbox             (throttled / batched / quiet-hours-aware egress)
+ * 5. runs + health      (observability, token ledger, watchdog)
+ */
+export class AgentDatabase {
+  public readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    const dir = path.dirname(dbPath);
+    if (dbPath !== ':memory:' && !fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS event_inbox (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        source_type TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        sender TEXT,
+        url TEXT,
+        raw_meta TEXT,
+        occurred_at TEXT NOT NULL,
+        priority TEXT,
+        score INTEGER,
+        triage_reason TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_inbox_status ON event_inbox(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_inbox_source ON event_inbox(source_type, status);
+
+      CREATE TABLE IF NOT EXISTS timers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('cron', 'once')),
+        cron_expr TEXT,
+        fire_at TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL DEFAULT 'system',
+        last_fired_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_timers_due ON timers(enabled, fire_at);
+
+      CREATE TABLE IF NOT EXISTS pending_approvals (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        chat_id TEXT,
+        tool_name TEXT NOT NULL,
+        tool_args TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        context_snapshot TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_approvals_status ON pending_approvals(status);
+
+      CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL DEFAULT 'feishu',
+        chat_id TEXT,
+        urgency TEXT NOT NULL CHECK (urgency IN ('immediate', 'batch')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        card_meta TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, urgency, created_at);
+
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        trigger_event_id TEXT,
+        trigger_type TEXT NOT NULL,
+        model TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        summary TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS connector_health (
+        connector_id TEXT PRIMARY KEY,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_success_at TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tracked_packages (
+        tracking_number TEXT PRIMARY KEY,
+        carrier TEXT NOT NULL,
+        pickup_code TEXT,
+        last_status TEXT NOT NULL,
+        source_event_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS oauth_tokens (
+        provider TEXT PRIMARY KEY,
+        access_token TEXT NOT NULL,
+        refresh_token TEXT,
+        expires_at TEXT,
+        scope TEXT,
+        account_label TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connector_configs (
+        id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'connected',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS feedback (
+        id TEXT PRIMARY KEY,
+        outbox_id TEXT NOT NULL,
+        rating TEXT NOT NULL CHECK (rating IN ('up', 'down')),
+        note TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feedback_outbox ON feedback(outbox_id);
+    `);
+  }
+
+  /**
+   * Idempotently enqueue an event into event_inbox.
+   * Returns { inserted: true, id } if new, or { inserted: false, id: null } if duplicate.
+   */
+  enqueueEvent(event: NewInboxEvent): { inserted: boolean; id: string | null } {
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO event_inbox (
+        id, idempotency_key, source_type, source_id, title, content,
+        sender, url, raw_meta, occurred_at, priority, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `);
+    const res = stmt.run(
+      id,
+      event.idempotencyKey,
+      event.sourceType,
+      event.sourceId,
+      event.title,
+      event.content,
+      event.sender ?? null,
+      event.url ?? null,
+      event.rawMeta ? JSON.stringify(event.rawMeta) : null,
+      event.occurredAt ?? now,
+      event.priority ?? null,
+      now,
+      now
+    );
+    return { inserted: Number(res.changes) > 0, id: Number(res.changes) > 0 ? id : null };
+  }
+
+  /**
+   * Claim the next pending event with interactive priority first (feishu_message / approval_callback),
+   * then timer_fired, then passive ingestion events.
+   */
+  claimNextPendingEvent(): InboxEvent | null {
+    const row = this.db
+      .prepare(
+        `
+      SELECT * FROM event_inbox
+      WHERE status = 'pending'
+      ORDER BY
+        CASE source_type
+          WHEN 'feishu_message' THEN 1
+          WHEN 'wechat_message' THEN 1
+          WHEN 'telegram_message' THEN 1
+          WHEN 'web_message' THEN 1
+          WHEN 'approval_callback' THEN 1
+          WHEN 'timer_fired' THEN 2
+          ELSE 3
+        END ASC,
+        created_at ASC
+      LIMIT 1
+    `
+      )
+      .get() as InboxEvent | undefined;
+
+    if (!row) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE event_inbox SET status = 'processing', updated_at = ? WHERE id = ?`)
+      .run(now, row.id);
+    return { ...row, status: 'processing', updated_at: now };
+  }
+
+  updateEventTriage(
+    id: string,
+    priority: EventPriority,
+    score: number,
+    reason: string,
+    status: EventStatus = 'triaged'
+  ) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE event_inbox
+         SET priority = ?, score = ?, triage_reason = ?, status = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(priority, score, reason, status, now, id);
+  }
+
+  markEventStatus(id: string, status: EventStatus, error?: string) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE event_inbox SET status = ?, error = ?, updated_at = ? WHERE id = ?`)
+      .run(status, error ?? null, now, id);
+  }
+
+  /** Recover events stuck in 'processing' after an unclean crash */
+  recoverStuckEvents(): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE event_inbox SET status = 'pending', updated_at = ? WHERE status = 'processing'`)
+      .run(now);
+    return Number(res.changes);
+  }
+
+  getDigestCandidates(limit = 30): InboxEvent[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM event_inbox
+         WHERE status = 'triaged' AND priority IN ('P0', 'P1')
+         ORDER BY CASE priority WHEN 'P0' THEN 1 ELSE 2 END, score DESC, created_at DESC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as InboxEvent[];
+  }
+
+  getRecentEvents(limit = 15): InboxEvent[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM event_inbox
+         WHERE source_type NOT IN ('feishu_message', 'wechat_message', 'telegram_message', 'web_message', 'approval_callback', 'timer_fired')
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as InboxEvent[];
+  }
+
+  listAllInboxEvents(limit = 50): InboxEvent[] {
+    return this.db
+      .prepare(`SELECT * FROM event_inbox ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as unknown as InboxEvent[];
+  }
+
+  listRecentOutbox(limit = 50): OutboxRow[] {
+    return this.db
+      .prepare(`SELECT * FROM outbox ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as unknown as OutboxRow[];
+  }
+
+  listApprovals(limit = 30): PendingApprovalRow[] {
+    return this.db
+      .prepare(`SELECT * FROM pending_approvals ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as unknown as PendingApprovalRow[];
+  }
+
+  listConnectorHealth(): ConnectorHealthRow[] {
+    return this.db
+      .prepare(`SELECT * FROM connector_health ORDER BY updated_at DESC`)
+      .all() as unknown as ConnectorHealthRow[];
+  }
+
+  deleteTimer(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM timers WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  upsertPackage(params: {
+    trackingNumber: string;
+    carrier: string;
+    pickupCode?: string | null;
+    lastStatus: string;
+    sourceEventId?: string;
+  }) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO tracked_packages (tracking_number, carrier, pickup_code, last_status, source_event_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tracking_number) DO UPDATE SET
+           pickup_code = COALESCE(excluded.pickup_code, tracked_packages.pickup_code),
+           last_status = excluded.last_status,
+           source_event_id = excluded.source_event_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        params.trackingNumber,
+        params.carrier,
+        params.pickupCode ?? null,
+        params.lastStatus,
+        params.sourceEventId ?? null,
+        now
+      );
+  }
+
+  listPackages(): Array<{
+    tracking_number: string;
+    carrier: string;
+    pickup_code: string | null;
+    last_status: string;
+    updated_at: string;
+  }> {
+    return this.db
+      .prepare(`SELECT * FROM tracked_packages ORDER BY updated_at DESC LIMIT 30`)
+      .all() as Array<{
+      tracking_number: string;
+      carrier: string;
+      pickup_code: string | null;
+      last_status: string;
+      updated_at: string;
+    }>;
+  }
+
+  // === OAuth Tokens ===
+  upsertOAuthToken(params: {
+    provider: string;
+    accessToken: string;
+    refreshToken?: string | null;
+    expiresAt?: string | null;
+    scope?: string | null;
+    accountLabel?: string | null;
+  }) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO oauth_tokens (provider, access_token, refresh_token, expires_at, scope, account_label, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider) DO UPDATE SET
+           access_token = excluded.access_token,
+           refresh_token = COALESCE(excluded.refresh_token, oauth_tokens.refresh_token),
+           expires_at = excluded.expires_at,
+           scope = excluded.scope,
+           account_label = COALESCE(excluded.account_label, oauth_tokens.account_label),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        params.provider,
+        params.accessToken,
+        params.refreshToken ?? null,
+        params.expiresAt ?? null,
+        params.scope ?? null,
+        params.accountLabel ?? null,
+        now
+      );
+  }
+
+  listOAuthTokens(): Array<{
+    provider: string;
+    account_label: string | null;
+    scope: string | null;
+    expires_at: string | null;
+    updated_at: string;
+  }> {
+    return this.db
+      .prepare(`SELECT provider, account_label, scope, expires_at, updated_at FROM oauth_tokens`)
+      .all() as Array<{
+      provider: string;
+      account_label: string | null;
+      scope: string | null;
+      expires_at: string | null;
+      updated_at: string;
+    }>;
+  }
+
+  deleteOAuthToken(provider: string): boolean {
+    const res = this.db.prepare(`DELETE FROM oauth_tokens WHERE provider = ?`).run(provider);
+    return Number(res.changes) > 0;
+  }
+
+  // === Unified Connector Store Configs ===
+  upsertConnectorConfig(id: string, config: Record<string, unknown>) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO connector_configs (id, config_json, status, updated_at)
+         VALUES (?, ?, 'connected', ?)
+         ON CONFLICT(id) DO UPDATE SET
+           config_json = excluded.config_json,
+           status = 'connected',
+           updated_at = excluded.updated_at`
+      )
+      .run(id, JSON.stringify(config), now);
+  }
+
+  listConnectorConfigs(): Array<{ id: string; config_json: string; status: string; updated_at: string }> {
+    return this.db
+      .prepare(`SELECT id, config_json, status, updated_at FROM connector_configs`)
+      .all() as Array<{ id: string; config_json: string; status: string; updated_at: string }>;
+  }
+
+  deleteConnectorConfig(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM connector_configs WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // === Online Eval Feedback (👍 / 👎) ===
+  recordFeedback(outboxId: string, rating: 'up' | 'down', note?: string): string {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`DELETE FROM feedback WHERE outbox_id = ?`)
+      .run(outboxId);
+    this.db
+      .prepare(
+        `INSERT INTO feedback (id, outbox_id, rating, note, created_at) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, outboxId, rating, note ?? null, now);
+    return id;
+  }
+
+  listFeedbackMap(): Map<string, 'up' | 'down'> {
+    const rows = this.db
+      .prepare(`SELECT outbox_id, rating FROM feedback`)
+      .all() as Array<{ outbox_id: string; rating: 'up' | 'down' }>;
+    return new Map(rows.map((r) => [r.outbox_id, r.rating]));
+  }
+
+  getFeedbackStats(): { up: number; down: number; total: number; satisfactionRate: number } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN rating = 'up' THEN 1 ELSE 0 END), 0) as up,
+           COALESCE(SUM(CASE WHEN rating = 'down' THEN 1 ELSE 0 END), 0) as down,
+           COUNT(*) as total
+         FROM feedback`
+      )
+      .get() as { up: number; down: number; total: number };
+    return {
+      ...row,
+      satisfactionRate: row.total > 0 ? Math.round((row.up / row.total) * 100) : 100,
+    };
+  }
+
+  getOutboxById(id: string): OutboxRow | null {
+    const row = this.db.prepare(`SELECT * FROM outbox WHERE id = ?`).get(id) as OutboxRow | undefined;
+    return row ?? null;
+  }
+
+  // === Timers ===
+  upsertTimer(params: {
+    name: string;
+    kind: 'cron' | 'once';
+    cronExpr?: string;
+    fireAt: string;
+    payload: Record<string, unknown>;
+    createdBy: 'system' | 'agent';
+  }): string {
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO timers (id, name, kind, cron_expr, fire_at, payload, enabled, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           kind = excluded.kind,
+           cron_expr = excluded.cron_expr,
+           fire_at = excluded.fire_at,
+           payload = excluded.payload,
+           enabled = 1`
+      )
+      .run(
+        id,
+        params.name,
+        params.kind,
+        params.cronExpr ?? null,
+        params.fireAt,
+        JSON.stringify(params.payload),
+        params.createdBy,
+        now
+      );
+    return id;
+  }
+
+  getDueTimers(nowIso = new Date().toISOString()): TimerRow[] {
+    return this.db
+      .prepare(`SELECT * FROM timers WHERE enabled = 1 AND fire_at <= ? ORDER BY fire_at ASC`)
+      .all(nowIso) as unknown as TimerRow[];
+  }
+
+  listTimers(): TimerRow[] {
+    return this.db
+      .prepare(`SELECT * FROM timers WHERE enabled = 1 ORDER BY fire_at ASC`)
+      .all() as unknown as TimerRow[];
+  }
+
+  advanceTimer(id: string, nextFireAt: string | null) {
+    const now = new Date().toISOString();
+    if (nextFireAt) {
+      this.db
+        .prepare(`UPDATE timers SET fire_at = ?, last_fired_at = ? WHERE id = ?`)
+        .run(nextFireAt, now, id);
+    } else {
+      this.db
+        .prepare(`UPDATE timers SET enabled = 0, last_fired_at = ? WHERE id = ?`)
+        .run(now, id);
+    }
+  }
+
+  // === Pending Approvals (Deferred Tool Calls) ===
+  createApproval(params: {
+    runId: string;
+    chatId?: string;
+    toolName: string;
+    toolArgs: unknown;
+    reason: string;
+    contextSnapshot: unknown;
+  }): string {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_approvals (
+           id, run_id, chat_id, tool_name, tool_args, reason, context_snapshot, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        id,
+        params.runId,
+        params.chatId ?? null,
+        params.toolName,
+        JSON.stringify(params.toolArgs),
+        params.reason,
+        JSON.stringify(params.contextSnapshot),
+        now
+      );
+    return id;
+  }
+
+  getApproval(id: string): PendingApprovalRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM pending_approvals WHERE id = ?`)
+      .get(id) as PendingApprovalRow | undefined;
+    return row ?? null;
+  }
+
+  resolveApproval(id: string, decision: 'approved' | 'rejected'): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE pending_approvals SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'`
+      )
+      .run(decision, now, id);
+    return Number(res.changes) > 0;
+  }
+
+  // === Outbox ===
+  enqueueOutbox(params: {
+    channel?: string;
+    chatId?: string;
+    urgency: 'immediate' | 'batch';
+    title: string;
+    body: string;
+    cardMeta?: Record<string, unknown>;
+  }): string {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO outbox (id, channel, chat_id, urgency, title, body, card_meta, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        id,
+        params.channel ?? 'feishu',
+        params.chatId ?? null,
+        params.urgency,
+        params.title,
+        params.body,
+        params.cardMeta ? JSON.stringify(params.cardMeta) : null,
+        now
+      );
+    return id;
+  }
+
+  getPendingOutbox(urgency?: 'immediate' | 'batch'): OutboxRow[] {
+    if (urgency) {
+      return this.db
+        .prepare(
+          `SELECT * FROM outbox WHERE status = 'pending' AND urgency = ? ORDER BY created_at ASC`
+        )
+        .all(urgency) as unknown as OutboxRow[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM outbox WHERE status = 'pending' ORDER BY created_at ASC`)
+      .all() as unknown as OutboxRow[];
+  }
+
+  markOutboxSent(id: string) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL WHERE id = ?`)
+      .run(now, id);
+  }
+
+  markOutboxFailed(id: string, error: string) {
+    this.db.prepare(`UPDATE outbox SET status = 'failed', error = ? WHERE id = ?`).run(error, id);
+  }
+
+  // === Runs & Token Ledger ===
+  startRun(triggerEventId: string | null, triggerType: string, model?: string): string {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO runs (id, trigger_event_id, trigger_type, model, status, started_at)
+         VALUES (?, ?, ?, ?, 'running', ?)`
+      )
+      .run(id, triggerEventId, triggerType, model ?? null, now);
+    return id;
+  }
+
+  finishRun(
+    id: string,
+    status: 'completed' | 'deferred' | 'failed',
+    stats: { inputTokens?: number; outputTokens?: number; summary?: string }
+  ) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE runs
+         SET status = ?, input_tokens = ?, output_tokens = ?, summary = ?, finished_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        status,
+        stats.inputTokens ?? 0,
+        stats.outputTokens ?? 0,
+        stats.summary ?? null,
+        now,
+        id
+      );
+  }
+
+  getUsageSummaryToday(): { runs: number; inputTokens: number; outputTokens: number } {
+    const dayPrefix = new Date().toISOString().slice(0, 10);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as runs,
+                COALESCE(SUM(input_tokens), 0) as inputTokens,
+                COALESCE(SUM(output_tokens), 0) as outputTokens
+         FROM runs WHERE started_at LIKE ?`
+      )
+      .get(`${dayPrefix}%`) as { runs: number; inputTokens: number; outputTokens: number };
+    return row;
+  }
+
+  // === Connector Health (Watchdog) ===
+  recordConnectorSuccess(connectorId: string) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO connector_health (connector_id, consecutive_failures, last_success_at, last_error, updated_at)
+         VALUES (?, 0, ?, NULL, ?)
+         ON CONFLICT(connector_id) DO UPDATE SET
+           consecutive_failures = 0,
+           last_success_at = excluded.last_success_at,
+           last_error = NULL,
+           updated_at = excluded.updated_at`
+      )
+      .run(connectorId, now, now);
+  }
+
+  recordConnectorFailure(connectorId: string, error: string): number {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO connector_health (connector_id, consecutive_failures, last_error, updated_at)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(connector_id) DO UPDATE SET
+           consecutive_failures = connector_health.consecutive_failures + 1,
+           last_error = excluded.last_error,
+           updated_at = excluded.updated_at`
+      )
+      .run(connectorId, error, now);
+
+    const row = this.db
+      .prepare(`SELECT consecutive_failures FROM connector_health WHERE connector_id = ?`)
+      .get(connectorId) as { consecutive_failures: number };
+    return row.consecutive_failures;
+  }
+
+  close() {
+    this.db.close();
+  }
+}
