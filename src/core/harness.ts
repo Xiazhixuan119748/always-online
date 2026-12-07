@@ -92,26 +92,51 @@ export class AgentHarness {
       return;
     }
 
-    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, this.router.getModelName('fast'));
+    const fastModel = this.router.getModelName('fast');
+    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, fastModel);
     try {
       const profile = this.memory.readFile('PROFILE.md') ?? '';
-      const result = await generateObject({
-        model: this.router.getModel('fast'),
-        schema: TriageSchema,
-        system: [
-          '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
-          '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
-          '',
-          profile,
-        ].join('\n'),
-        prompt: [
-          `来源类型: ${event.source_type} (${event.source_id})`,
-          `发送者: ${event.sender ?? '未知'}`,
-          `标题: ${event.title}`,
-          `链接: ${event.url ?? '无'}`,
-          `正文:\n${event.content.slice(0, 3000)}`,
-        ].join('\n'),
-      });
+      const triageSystem = [
+        '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
+        '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
+        '',
+        profile,
+      ].join('\n');
+      const triagePrompt = [
+        `来源类型: ${event.source_type} (${event.source_id})`,
+        `发送者: ${event.sender ?? '未知'}`,
+        `标题: ${event.title}`,
+        `链接: ${event.url ?? '无'}`,
+        `正文:\n${event.content.slice(0, 3000)}`,
+      ].join('\n');
+
+      let result;
+      try {
+        result = await generateObject({
+          model: this.router.getModelByName(fastModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      } catch (primaryErr) {
+        const smartModel = this.router.getModelName('smart');
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? smartModel !== fastModel
+            ? smartModel
+            : this.router.getFallbackModelName(fastModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(
+          `Triage model "${fastModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+        );
+        result = await generateObject({
+          model: this.router.getModelByName(fallbackModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      }
 
       const { priority, score, reason, shortSummary, needsAutonomousAction, actionHint } =
         result.object;
