@@ -701,8 +701,12 @@ export class AgentHarness {
    */
   async streamWebChat(
     userPrompt: string,
-    emit: (event: string, data: unknown) => void
+    emit: (event: string, data: unknown) => void,
+    sessionId?: string
   ): Promise<void> {
+    if (sessionId && sessionId !== 'main') {
+      this.db.touchSession(sessionId, userPrompt);
+    }
     const enq = this.db.enqueueEvent({
       idempotencyKey: `web-stream:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
       sourceType: 'web_message',
@@ -710,7 +714,8 @@ export class AgentHarness {
       title: userPrompt.slice(0, 60),
       content: userPrompt,
       sender: 'web_user',
-      rawMeta: { channel: 'feishu' },
+      sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
+      rawMeta: { channel: 'feishu', sessionId },
     });
     const eventId = enq.id!;
     this.db.markEventStatus(eventId, 'processing');
@@ -720,6 +725,7 @@ export class AgentHarness {
       emit('delta', { text: fallback });
       const outboxId = this.db.enqueueOutbox({
         channel: 'feishu',
+        sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
         urgency: 'immediate',
         title: '🤖 Personal Agent',
         body: fallback,
@@ -795,6 +801,7 @@ export class AgentHarness {
         outboxId = this.db.enqueueOutbox({
           channel: 'feishu',
           chatId: this.defaultChatId,
+          sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
           urgency: 'immediate',
           title: '🤖 Personal Agent',
           body: fullText.trim() || '已完成处理。',
