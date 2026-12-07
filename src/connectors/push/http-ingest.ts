@@ -24,7 +24,7 @@ import {
   requestWechatQrCode,
   type WechatClawBotChannel,
 } from '../../channels/wechat-clawbot.js';
-import { startFeishuCliQuickCreate } from '../../auth/feishu-cli.js';
+import { getFeishuCliStatus, startFeishuCliQuickCreate } from '../../auth/feishu-cli.js';
 import {
   beginDouyinQrLogin,
   getDouyinAuthStatus,
@@ -385,6 +385,14 @@ export class HttpIngestServer {
         this.sendJson(res, 200, { ok: true, authUrl });
         return;
       }
+      if (req.method === 'GET' && pathname === '/api/v1/feishu-cli/status') {
+        const st = getFeishuCliStatus();
+        if (st.connected) {
+          this.db.upsertConnectorConfig('feishu', { via: 'lark-cli', verified: true });
+        }
+        this.sendJson(res, 200, { ok: true, ...st });
+        return;
+      }
 
       // === Douyin Official CLI QR Code Login ===
       if (req.method === 'GET' && pathname === '/api/v1/douyin/qrcode') {
@@ -443,7 +451,13 @@ export class HttpIngestServer {
         const dyStatus = await getDouyinAuthStatus();
         if (dyStatus.loggedIn) connectedIds.add('douyin');
         if (isXhsConnected()) connectedIds.add('xiaohongshu');
-        if (connView.feishu.configured || oauthMap.get('feishu')?.connected) connectedIds.add('feishu');
+        if (
+          connView.feishu.configured ||
+          oauthMap.get('feishu')?.connected ||
+          getFeishuCliStatus().connected
+        ) {
+          connectedIds.add('feishu');
+        }
         if (connView.imap.enabled && connView.imap.host.includes('qq')) connectedIds.add('qq-mail');
         if (connView.imap.enabled && connView.imap.host.includes('163')) connectedIds.add('163-mail');
         if (composioMap.get('gmail') || oauthMap.get('google')?.connected) connectedIds.add('gmail');

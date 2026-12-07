@@ -1189,6 +1189,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     }
 
     async function launchFeishuCli() {
+      if (wxPollTimer) { clearInterval(wxPollTimer); wxPollTimer = null; }
       const btn = document.getElementById('feishuCliBtn');
       const msg = document.getElementById('feishuCliMsg');
       btn.disabled = true;
@@ -1197,11 +1198,33 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         const res = await fetch('/api/v1/feishu-cli/init', { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || '拉起失败');
-        msg.innerHTML = '✅ 已获取飞书授权链接，正在跳转… 如未自动打开请点：<a href="' + esc(data.authUrl) + '" target="_blank" style="color:var(--accent)">打开飞书开放平台</a>';
+        msg.innerHTML = '● 等待你在飞书开放平台完成授权… 如未自动打开请点：<a href="' + esc(data.authUrl) + '" target="_blank" style="color:var(--accent)">打开飞书开放平台</a>';
         window.open(data.authUrl, '_blank');
+
+        // Poll until Feishu CLI authorization finishes, then auto-close & switch to 已连接
+        wxPollTimer = setInterval(async () => {
+          try {
+            const stRes = await fetch('/api/v1/feishu-cli/status');
+            const st = await stRes.json();
+            if (st.connected) {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--ok)';
+              msg.textContent = '✅ 飞书授权成功！正在自动返回…';
+              setTimeout(async () => {
+                closeSetup();
+                await openConnections();
+                switchStoreTab('connected');
+              }, 800);
+            } else if (st.status === 'error') {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--urgent)';
+              msg.textContent = '❌ ' + (st.error || '授权失败，请重试');
+              btn.disabled = false;
+            }
+          } catch {}
+        }, 2000);
       } catch (err) {
         msg.textContent = '❌ ' + (err.message || err);
-      } finally {
         btn.disabled = false;
       }
     }
