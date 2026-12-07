@@ -470,7 +470,7 @@ export class HttpIngestServer {
       // === QQ Agent Mail (@agent.qq.com) One-Click OAuth ===
       if (req.method === 'POST' && pathname === '/api/v1/agent-mail/login') {
         const { authUrl } = await startAgentMailLogin(() => {
-          this.pullScheduler?.startOrRestartAgentMail(3);
+          this.pullScheduler?.startOrRestartAgentMail();
         });
         this.sendJson(res, 200, { ok: true, authUrl });
         return;
@@ -482,7 +482,7 @@ export class HttpIngestServer {
             email: st.email,
             verified: true,
           });
-          this.pullScheduler?.startOrRestartAgentMail(3);
+          this.pullScheduler?.startOrRestartAgentMail();
         }
         this.sendJson(res, 200, { ok: true, ...st });
         return;

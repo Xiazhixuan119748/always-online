@@ -4,7 +4,7 @@ import { pollRssFeeds } from './rss.js';
 import { pollGitHub } from './github.js';
 import { pollImapEmails } from './imap.js';
 import { pollCalendarFeeds } from './caldav.js';
-import { getAgentMailStatus, pollAgentMailInbox } from '../../auth/agent-mail.js';
+import { AgentMailWatcher, getAgentMailStatus, pollAgentMailInbox } from '../../auth/agent-mail.js';
 import type { PullConnector } from '../types.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -19,6 +19,7 @@ export class PullConnectorScheduler {
   private intervals: NodeJS.Timeout[] = [];
   private imapInterval: NodeJS.Timeout | null = null;
   private agentMailInterval: NodeJS.Timeout | null = null;
+  private agentMailWatcher: AgentMailWatcher | null = null;
   private customConnectors: PullConnector[] = [];
 
   constructor(
@@ -64,9 +65,9 @@ export class PullConnectorScheduler {
       this.startOrRestartImap(imap.intervalMinutes);
     }
 
-    // Auto-start QQ Agent Mail poller if already authorized
+    // Auto-start QQ Agent Mail real-time +watch listener if already authorized
     void getAgentMailStatus().then((st) => {
-      if (st.connected) this.startOrRestartAgentMail(3);
+      if (st.connected) this.startOrRestartAgentMail();
     });
 
     if (calendar.enabled && calendar.feeds.length > 0) {
@@ -123,21 +124,33 @@ export class PullConnectorScheduler {
     }
   }
 
-  startOrRestartAgentMail(intervalMinutes = 3) {
+  startOrRestartAgentMail(fallbackIntervalMinutes = 15) {
     this.stopAgentMail();
-    const run = async () => {
+
+    // 1. Start real-time push listener via `agently-cli message +watch` (NDJSON)
+    this.agentMailWatcher = new AgentMailWatcher(this.db, this.onNewEvents);
+    void this.agentMailWatcher.start();
+
+    // 2. Run one initial sync + low-frequency reconciliation fallback (idempotent)
+    const syncOnce = async () => {
       const added = await pollAgentMailInbox(this.db);
       if (added > 0) {
-        log.info(`QQ Agent Mail pulled ${added} new email(s)`);
+        log.info(`QQ Agent Mail sync pulled ${added} new email(s)`);
         this.onNewEvents();
       }
     };
-    void run();
-    this.agentMailInterval = setInterval(() => void run(), intervalMinutes * 60_000);
-    log.info(`QQ Agent Mail watcher active (polling every ${intervalMinutes}m)`);
+    void syncOnce();
+    this.agentMailInterval = setInterval(() => void syncOnce(), fallbackIntervalMinutes * 60_000);
+    log.info(
+      `QQ Agent Mail real-time +watch active (with ${fallbackIntervalMinutes}m reconciliation fallback)`
+    );
   }
 
   stopAgentMail() {
+    if (this.agentMailWatcher) {
+      this.agentMailWatcher.stop();
+      this.agentMailWatcher = null;
+    }
     if (this.agentMailInterval) {
       clearInterval(this.agentMailInterval);
       this.agentMailInterval = null;
