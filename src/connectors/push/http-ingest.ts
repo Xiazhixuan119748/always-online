@@ -34,6 +34,7 @@ import {
   pollDouyinQrLogin,
 } from '../../auth/douyin-cli.js';
 import { getXhsStatus, isXhsConnected, launchXhsQrLogin, logoutXhs } from '../../auth/xhs-login.js';
+import { getAgentMailStatus, startAgentMailLogin } from '../../auth/agent-mail.js';
 import { DASHBOARD_HTML } from '../../web/dashboard.js';
 import { USER_UI_HTML } from '../../web/user-ui.js';
 import { createLogger } from '../../utils/logger.js';
@@ -427,6 +428,27 @@ export class HttpIngestServer {
         return;
       }
 
+      // === QQ Agent Mail (@agent.qq.com) One-Click OAuth ===
+      if (req.method === 'POST' && pathname === '/api/v1/agent-mail/login') {
+        const { authUrl } = await startAgentMailLogin(() => {
+          this.pullScheduler?.startOrRestartAgentMail(3);
+        });
+        this.sendJson(res, 200, { ok: true, authUrl });
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/v1/agent-mail/status') {
+        const st = await getAgentMailStatus();
+        if (st.connected) {
+          this.db.upsertConnectorConfig('agent-mail', {
+            email: st.email,
+            verified: true,
+          });
+          this.pullScheduler?.startOrRestartAgentMail(3);
+        }
+        this.sendJson(res, 200, { ok: true, ...st });
+        return;
+      }
+
       // === Unified Connector Store API ===
       if (req.method === 'GET' && pathname === '/api/v1/connector-store') {
         const origin = `http://${req.headers.host ?? `127.0.0.1:${this.config.port}`}`;
@@ -454,6 +476,8 @@ export class HttpIngestServer {
         const dyStatus = await getDouyinAuthStatus();
         if (dyStatus.loggedIn) connectedIds.add('douyin');
         if (isXhsConnected()) connectedIds.add('xiaohongshu');
+        const amStatus = await getAgentMailStatus();
+        if (amStatus.connected) connectedIds.add('agent-mail');
         if (
           connView.feishu.configured ||
           oauthMap.get('feishu')?.connected ||
@@ -544,6 +568,8 @@ export class HttpIngestServer {
         if (id === 'qq-mail' || id === '163-mail') {
           saveConnectionsUpdate({ imap: { enabled: false } });
           this.pullScheduler?.stopImap();
+        } else if (id === 'agent-mail') {
+          this.pullScheduler?.stopAgentMail();
         } else if (id === 'douyin') {
           await logoutDouyin();
         } else if (id === 'xiaohongshu') {

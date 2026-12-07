@@ -483,10 +483,10 @@ export class AgentHarness {
       }),
       run_cli: tool({
         description:
-          '受控 CLI 执行器（白名单仅放行 douyin-open-cli 与 lark-cli）。只读查询（如查抖音收藏 user / 作品 video / auth status，或查飞书文档/日程）直接执行；任何写入/发布/删除操作会自动挂起审批卡片，由用户确认后执行。',
+          '受控 CLI 执行器（白名单放行 douyin-open-cli、lark-cli 与 QQ Agent Mail 的 agently-cli）。只读查询（如查抖音收藏、飞书文档、agently-cli +me / message +list / +read / +search）自动执行；任何写入/发布/发邮件/删除操作（如 +send / +reply / +delete）自动挂起审批卡片，由用户确认后执行。',
         parameters: z.object({
-          tool: z.enum(['douyin-open-cli', 'lark-cli']),
-          args: z.array(z.string()).describe('命令行参数数组，例如 ["auth", "status", "--output", "json"]'),
+          tool: z.enum(['douyin-open-cli', 'lark-cli', 'agently-cli']),
+          args: z.array(z.string()).describe('命令行参数数组，例如 ["message", "+list", "--limit", "10"]'),
           reason: z.string().describe('本次调用的简短中文说明'),
         }),
         execute: async ({ tool: cliTool, args, reason }) => {

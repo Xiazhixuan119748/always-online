@@ -4,6 +4,7 @@ import { pollRssFeeds } from './rss.js';
 import { pollGitHub } from './github.js';
 import { pollImapEmails } from './imap.js';
 import { pollCalendarFeeds } from './caldav.js';
+import { getAgentMailStatus, pollAgentMailInbox } from '../../auth/agent-mail.js';
 import type { PullConnector } from '../types.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -17,6 +18,7 @@ const log = createLogger('pull-scheduler');
 export class PullConnectorScheduler {
   private intervals: NodeJS.Timeout[] = [];
   private imapInterval: NodeJS.Timeout | null = null;
+  private agentMailInterval: NodeJS.Timeout | null = null;
   private customConnectors: PullConnector[] = [];
 
   constructor(
@@ -61,6 +63,11 @@ export class PullConnectorScheduler {
     if (imap.enabled) {
       this.startOrRestartImap(imap.intervalMinutes);
     }
+
+    // Auto-start QQ Agent Mail poller if already authorized
+    void getAgentMailStatus().then((st) => {
+      if (st.connected) this.startOrRestartAgentMail(3);
+    });
 
     if (calendar.enabled && calendar.feeds.length > 0) {
       const run = async () => {
@@ -116,8 +123,31 @@ export class PullConnectorScheduler {
     }
   }
 
+  startOrRestartAgentMail(intervalMinutes = 3) {
+    this.stopAgentMail();
+    const run = async () => {
+      const added = await pollAgentMailInbox(this.db);
+      if (added > 0) {
+        log.info(`QQ Agent Mail pulled ${added} new email(s)`);
+        this.onNewEvents();
+      }
+    };
+    void run();
+    this.agentMailInterval = setInterval(() => void run(), intervalMinutes * 60_000);
+    log.info(`QQ Agent Mail watcher active (polling every ${intervalMinutes}m)`);
+  }
+
+  stopAgentMail() {
+    if (this.agentMailInterval) {
+      clearInterval(this.agentMailInterval);
+      this.agentMailInterval = null;
+      log.info('QQ Agent Mail watcher stopped');
+    }
+  }
+
   stop() {
     this.stopImap();
+    this.stopAgentMail();
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
     log.info('PullConnectorScheduler stopped');
