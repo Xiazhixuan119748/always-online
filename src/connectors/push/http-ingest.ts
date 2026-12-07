@@ -7,6 +7,8 @@ import type { SkillRegistry } from '../../core/skills.js';
 import type { ModelRouter } from '../../core/llm.js';
 import type { AgentHarness } from '../../core/harness.js';
 import { extractExpressInfo } from '../pull/express.js';
+import { verifyImapConnection } from '../pull/imap.js';
+import type { PullConnectorScheduler } from '../pull/scheduler.js';
 import { getConnectionsView, saveConnectionsUpdate, type ConnectionsUpdate } from '../../config/writer.js';
 import {
   buildOAuthAuthorizeUrl,
@@ -89,7 +91,8 @@ export class HttpIngestServer {
     private readonly onEventEnqueued: () => void,
     private readonly wechatChannel?: WechatClawBotChannel,
     private readonly router?: ModelRouter,
-    private readonly harness?: AgentHarness
+    private readonly harness?: AgentHarness,
+    private readonly pullScheduler?: PullConnectorScheduler
   ) {}
 
   async start(): Promise<void> {
@@ -484,9 +487,13 @@ export class HttpIngestServer {
             return this.sendJson(res, 400, { error: '请填写完整的邮箱地址和 IMAP 授权码' });
           }
           const host = id === 'qq-mail' ? 'imap.qq.com' : 'imap.163.com';
+          // Verify real IMAP credentials before marking connected
+          await verifyImapConnection({ host, port: 993, user: email, pass: authCode });
           saveConnectionsUpdate({
             imap: { enabled: true, host, port: 993, user: email, pass: authCode },
           });
+          // Hot-start periodic email polling immediately (every 5 minutes) with zero restart
+          this.pullScheduler?.startOrRestartImap(5);
         } else if (id === 'feishu') {
           const appId = String(body.appId || '').trim();
           const appSecret = String(body.appSecret || '').trim();
@@ -536,6 +543,7 @@ export class HttpIngestServer {
         this.db.deleteConnectorConfig(id);
         if (id === 'qq-mail' || id === '163-mail') {
           saveConnectionsUpdate({ imap: { enabled: false } });
+          this.pullScheduler?.stopImap();
         } else if (id === 'douyin') {
           await logoutDouyin();
         } else if (id === 'xiaohongshu') {
