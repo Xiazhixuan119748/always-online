@@ -811,6 +811,13 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       },
       // 邮箱
       {
+        id: 'agent-mail', category: '邮箱', name: 'Agent Mail (QQ 邮箱)', subtitle: '官方 @agent.qq.com · 零授权码一键授权', icon: '⚡',
+        canDoTitle: '专属 Agent 邮箱自动收发与监听',
+        canDoDesc: '通过腾讯 QQ 邮箱官方 agently-cli 一键微信/QQ 授权，免开 IMAP、免填授权码，新邮件自动巡检处理，发邮件自动触发审批。',
+        authNote: '腾讯官方 OAuth 授权，凭据保存在系统钥匙串中，绝不触碰你的登录密码。',
+        setupType: 'agent-mail-oauth',
+      },
+      {
         id: 'qq-mail', category: '邮箱', name: 'QQ邮箱', subtitle: '收发邮件、查找重要信息', icon: '✉️',
         canDoTitle: '在对话里查看邮件',
         canDoDesc: '让 Agent 帮你读摘要、盯重要来信、提取账单与验证码。',
@@ -1007,6 +1014,15 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         document.getElementById('setupPage').classList.add('open');
         loadWechatQr();
         return;
+      } else if (item.setupType === 'agent-mail-oauth') {
+        body += \`
+          <div class="guide-box" style="text-align:center">
+            <div style="font-size:14px;font-weight:600;margin-bottom:6px">QQ 邮箱 Agent Mail 一键授权</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">点击下方按钮生成官方授权链接，在浏览器中用微信/QQ 完成授权后将自动关闭并返回，无需填写任何授权码。</div>
+            <button class="btn-full" id="amBtn" style="margin-top:0;border-radius:10px" onclick="launchAgentMail()">⚡ 去腾讯官方授权 Agent Mail</button>
+            <div id="amMsg" style="font-size:12px;color:var(--muted);margin-top:10px;word-break:break-all"></div>
+          </div>
+        \`;
       } else if (item.setupType === 'feishu-cli') {
         body += \`
           <div class="guide-box" style="text-align:center">
@@ -1188,6 +1204,48 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       }
     }
 
+    async function launchAgentMail() {
+      if (wxPollTimer) { clearInterval(wxPollTimer); wxPollTimer = null; }
+      const btn = document.getElementById('amBtn');
+      const msg = document.getElementById('amMsg');
+      btn.disabled = true;
+      msg.style.color = 'var(--muted)';
+      msg.textContent = '正在启动 agently-cli 获取官方授权链接…';
+      try {
+        const res = await fetch('/api/v1/agent-mail/login', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '拉起失败');
+        msg.innerHTML = '请点击或复制以下链接在浏览器中完成授权：<div class="code-box" style="margin-top:6px"><a href="' + esc(data.authUrl) + '" target="_blank" style="color:var(--accent)">' + esc(data.authUrl) + '</a></div>';
+        window.open(data.authUrl, '_blank');
+
+        wxPollTimer = setInterval(async () => {
+          try {
+            const stRes = await fetch('/api/v1/agent-mail/status');
+            const st = await stRes.json();
+            if (st.connected) {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--ok)';
+              msg.textContent = '✅ 邮箱 ' + (st.email || '') + ' 已授权成功！正在自动返回…';
+              setTimeout(async () => {
+                closeSetup();
+                await openConnections();
+                switchStoreTab('connected');
+              }, 900);
+            } else if (st.status === 'error') {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--urgent)';
+              msg.textContent = '❌ ' + (st.error || '授权失败，请重试');
+              btn.disabled = false;
+            }
+          } catch {}
+        }, 2000);
+      } catch (err) {
+        msg.style.color = 'var(--urgent)';
+        msg.textContent = '❌ ' + (err.message || err);
+        btn.disabled = false;
+      }
+    }
+
     async function launchFeishuCli() {
       if (wxPollTimer) { clearInterval(wxPollTimer); wxPollTimer = null; }
       const btn = document.getElementById('feishuCliBtn');
@@ -1247,6 +1305,15 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       let payload = {};
       if (item.setupType === 'imap') {
         payload = { email: document.getElementById('f_email').value, authCode: document.getElementById('f_code').value };
+      } else if (item.setupType === 'agent-mail-oauth') {
+        body += \`
+          <div class="guide-box" style="text-align:center">
+            <div style="font-size:14px;font-weight:600;margin-bottom:6px">QQ 邮箱 Agent Mail 一键授权</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">点击下方按钮生成官方授权链接，在浏览器中用微信/QQ 完成授权后将自动关闭并返回，无需填写任何授权码。</div>
+            <button class="btn-full" id="amBtn" style="margin-top:0;border-radius:10px" onclick="launchAgentMail()">⚡ 去腾讯官方授权 Agent Mail</button>
+            <div id="amMsg" style="font-size:12px;color:var(--muted);margin-top:10px;word-break:break-all"></div>
+          </div>
+        \`;
       } else if (item.setupType === 'feishu-cli') {
         payload = {
           appId: document.getElementById('f_appid').value,
