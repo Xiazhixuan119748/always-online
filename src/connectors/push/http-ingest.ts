@@ -9,6 +9,7 @@ import type { AgentHarness } from '../../core/harness.js';
 import { extractExpressInfo } from '../pull/express.js';
 import { verifyImapConnection } from '../pull/imap.js';
 import type { PullConnectorScheduler } from '../pull/scheduler.js';
+import type { McpManager } from '../../mcp/client.js';
 import { getConnectionsView, saveConnectionsUpdate, type ConnectionsUpdate } from '../../config/writer.js';
 import {
   buildOAuthAuthorizeUrl,
@@ -93,7 +94,8 @@ export class HttpIngestServer {
     private readonly wechatChannel?: WechatClawBotChannel,
     private readonly router?: ModelRouter,
     private readonly harness?: AgentHarness,
-    private readonly pullScheduler?: PullConnectorScheduler
+    private readonly pullScheduler?: PullConnectorScheduler,
+    private readonly mcp?: McpManager
   ) {}
 
   async start(): Promise<void> {
@@ -423,6 +425,11 @@ export class HttpIngestServer {
         const st = getXhsStatus();
         if (st.connected) {
           this.db.upsertConnectorConfig('xiaohongshu', { verified: true });
+          void this.mcp?.connectSingle({
+            name: 'xiaohongshu',
+            command: 'npx',
+            args: ['-y', 'rednote-mcp'],
+          });
         }
         this.sendJson(res, 200, { ok: true, ...st });
         return;
@@ -574,6 +581,7 @@ export class HttpIngestServer {
           await logoutDouyin();
         } else if (id === 'xiaohongshu') {
           logoutXhs();
+          await this.mcp?.disconnect('xiaohongshu');
         } else if (id === 'rss') {
           saveConnectionsUpdate({ rss: { enabled: false } });
         } else if (id === 'github') {
