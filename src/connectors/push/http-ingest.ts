@@ -237,9 +237,10 @@ export class HttpIngestServer {
             };
           });
 
-        const messages = [...userMsgs, ...agentMsgs].sort((a, b) =>
-          a.createdAt.localeCompare(b.createdAt)
-        );
+        const since = url.searchParams.get('since') || '';
+        const messages = [...userMsgs, ...agentMsgs]
+          .filter((m) => !since || m.createdAt >= since)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         const pendingCount = inbox.filter(
           (e) =>
             [
