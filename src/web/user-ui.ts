@@ -445,6 +445,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       <span class="status-pill" id="modelStatus">7×24 在线</span>
     </div>
     <div class="header-actions">
+      <button class="btn-ghost" onclick="startNewChat()">➕ 新对话</button>
       <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
       <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
       <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
@@ -504,6 +505,15 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     let lastRenderKey = '';
     let waitingReply = false;
     let isStreaming = false;
+    let chatSince = localStorage.getItem('always_online_chat_since') || '';
+
+    async function startNewChat() {
+      chatSince = new Date().toISOString();
+      localStorage.setItem('always_online_chat_since', chatSince);
+      lastRenderKey = '';
+      waitingReply = false;
+      await loadHistory(true);
+    }
 
     async function loadModels() {
       try {
@@ -571,7 +581,8 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     async function loadHistory(forceScroll = false) {
       if (isStreaming) return;
       try {
-        const res = await fetch('/api/v1/chat-history');
+        const qs = chatSince ? '?since=' + encodeURIComponent(chatSince) : '';
+        const res = await fetch('/api/v1/chat-history' + qs);
         const data = await res.json();
         const tok = data.usageToday ? ((data.usageToday.inputTokens + data.usageToday.outputTokens) / 1000).toFixed(1) + 'k tok' : '';
         document.getElementById('modelStatus').textContent = data.llmConfigured
