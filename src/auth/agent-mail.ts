@@ -142,6 +142,83 @@ export async function startAgentMailLogin(onAuthorized?: () => void): Promise<{ 
   });
 }
 
+function stripHtmlToText(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function normalizeAgentMailMessage(
+  msg: Record<string, unknown>,
+  accountEmail: string
+): {
+  idempotencyKey: string;
+  sourceType: 'email';
+  sourceId: string;
+  title: string;
+  content: string;
+  sender: string;
+  occurredAt: string;
+  rawMeta: Record<string, unknown>;
+} | null {
+  const id = String(msg.message_id ?? msg.id ?? msg.msg_id ?? msg.messageId ?? '').trim();
+  if (!id) return null;
+
+  const subject = String(msg.subject ?? msg.title ?? '(无主题)');
+  let sender = 'unknown';
+  const rawFrom = msg.from ?? msg.sender;
+  if (typeof rawFrom === 'string' && rawFrom.trim()) {
+    sender = rawFrom.trim();
+  } else if (rawFrom && typeof rawFrom === 'object') {
+    const f = rawFrom as { name?: unknown; email?: unknown };
+    const name = typeof f.name === 'string' ? f.name.trim() : '';
+    const email = typeof f.email === 'string' ? f.email.trim() : '';
+    sender = name && email && name !== email ? `${name} <${email}>` : email || name || 'unknown';
+  }
+
+  const rawBody = typeof msg.body === 'string' ? msg.body : '';
+  const bodyFormat = String(msg.body_format ?? '').toUpperCase();
+  const cleanBody = rawBody
+    ? bodyFormat === 'HTML' || /<[a-z][\s\S]*>/i.test(rawBody)
+      ? stripHtmlToText(rawBody)
+      : rawBody.trim()
+    : '';
+  const content = cleanBody || String(msg.snippet ?? msg.preview ?? subject);
+
+  const rawDate = msg.created_at ?? msg.date;
+  const occurredAt = typeof rawDate === 'string' ? rawDate : new Date().toISOString();
+
+  const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+
+  return {
+    idempotencyKey: `agent-mail:${id}`,
+    sourceType: 'email',
+    sourceId: accountEmail || 'agent-mail',
+    title: subject,
+    content: content.slice(0, 4000),
+    sender,
+    occurredAt,
+    rawMeta: {
+      messageId: id,
+      rfcMessageId: msg.rfc_message_id ?? undefined,
+      hasAttachments: Boolean(msg.has_attachments ?? attachments.length > 0),
+      attachments,
+      dir: msg.dir ?? undefined,
+    },
+  };
+}
+
 /**
  * Polls recent messages from QQ Agent Mail (`agently-cli message +list --limit 10`)
  * and idempotently writes new emails into `event_inbox`.
@@ -188,32 +265,9 @@ export async function pollAgentMailInbox(db: AgentDatabase): Promise<number> {
     }
 
     for (const msg of items) {
-      const id = String(msg.message_id ?? msg.id ?? msg.msg_id ?? msg.messageId ?? '');
-      const subject = String(msg.subject ?? msg.title ?? '(无主题)');
-      let sender = 'unknown';
-      const rawFrom = msg.from ?? msg.sender;
-      if (typeof rawFrom === 'string' && rawFrom.trim()) {
-        sender = rawFrom.trim();
-      } else if (rawFrom && typeof rawFrom === 'object') {
-        const f = rawFrom as { name?: unknown; email?: unknown };
-        const name = typeof f.name === 'string' ? f.name.trim() : '';
-        const email = typeof f.email === 'string' ? f.email.trim() : '';
-        sender = name && email && name !== email ? `${name} <${email}>` : email || name || 'unknown';
-      }
-      const snippet = String(msg.snippet ?? msg.body ?? msg.preview ?? subject);
-      const rawDate = msg.created_at ?? msg.date;
-      const date = typeof rawDate === 'string' ? rawDate : new Date().toISOString();
-      if (!id) continue;
-
-      const enq = db.enqueueEvent({
-        idempotencyKey: `agent-mail:${id}`,
-        sourceType: 'email',
-        sourceId: st.email || 'agent-mail',
-        title: subject,
-        content: snippet.slice(0, 3000),
-        sender,
-        occurredAt: date,
-      });
+      const normalized = normalizeAgentMailMessage(msg, st.email || 'agent-mail');
+      if (!normalized) continue;
+      const enq = db.enqueueEvent(normalized);
       if (enq.inserted) added++;
     }
     db.recordConnectorSuccess('agent-mail');
@@ -224,4 +278,126 @@ export async function pollAgentMailInbox(db: AgentDatabase): Promise<number> {
   }
 
   return added;
+}
+
+/**
+ * Real-time push listener powered by `agently-cli message +watch` (NDJSON streaming).
+ * Eliminates polling latency and API quota overhead, automatically reconnecting
+ * with exponential backoff after laptop sleep or transient network drops.
+ */
+export class AgentMailWatcher {
+  private proc: ChildProcess | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private stopped = true;
+  private backoffMs = 3_000;
+  private accountEmail = 'agent-mail';
+
+  constructor(
+    private readonly db: AgentDatabase,
+    private readonly onNewEvents: () => void
+  ) {}
+
+  isActive(): boolean {
+    return !this.stopped && this.proc !== null && !this.proc.killed;
+  }
+
+  async start(): Promise<void> {
+    this.stopped = false;
+    const st = await getAgentMailStatus();
+    if (!st.connected) {
+      log.info('Agent Mail not connected, skipping +watch startup');
+      this.stopped = true;
+      return;
+    }
+    this.accountEmail = st.email || 'agent-mail';
+    this.spawnWatcher();
+  }
+
+  private spawnWatcher() {
+    if (this.stopped) return;
+    if (this.proc && !this.proc.killed) {
+      this.proc.kill();
+      this.proc = null;
+    }
+
+    const bin = resolveAgentlyBin();
+    const proc = spawn(bin, ['message', '+watch'], {
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this.proc = proc;
+    log.info(`QQ Agent Mail real-time push watcher started (${this.accountEmail})`);
+
+    let buffer = '';
+    proc.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf-8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('{')) continue;
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const msgObj =
+            parsed.message && typeof parsed.message === 'object'
+              ? (parsed.message as Record<string, unknown>)
+              : parsed;
+          const normalized = normalizeAgentMailMessage(msgObj, this.accountEmail);
+          if (!normalized) continue;
+
+          const enq = this.db.enqueueEvent(normalized);
+          this.db.recordConnectorSuccess('agent-mail');
+          this.backoffMs = 3_000;
+          if (enq.inserted) {
+            log.info(`QQ Agent Mail +watch pushed new email: "${normalized.title}" from ${normalized.sender}`);
+            this.onNewEvents();
+          }
+        } catch (err) {
+          log.warn('Failed to parse +watch NDJSON line', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    });
+
+    let stderrTail = '';
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf-8')).slice(-400);
+    });
+
+    proc.on('error', (err) => {
+      log.warn('QQ Agent Mail +watch process error', { error: err.message });
+      this.db.recordConnectorFailure('agent-mail', err.message);
+    });
+
+    proc.on('exit', (code, signal) => {
+      if (this.proc === proc) this.proc = null;
+      if (this.stopped) return;
+
+      const reason = `agently-cli message +watch exited (code=${code}, signal=${signal})${stderrTail ? ': ' + stderrTail.trim() : ''}`;
+      log.warn(`${reason}; reconnecting in ${Math.round(this.backoffMs / 1000)}s`);
+      this.db.recordConnectorFailure('agent-mail', reason);
+
+      const delay = this.backoffMs;
+      this.backoffMs = Math.min(this.backoffMs * 2, 60_000);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        void this.start();
+      }, delay);
+    });
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.proc && !this.proc.killed) {
+      this.proc.kill();
+      this.proc = null;
+      log.info('QQ Agent Mail real-time push watcher stopped');
+    }
+  }
 }
