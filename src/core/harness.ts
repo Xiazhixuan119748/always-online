@@ -2,7 +2,7 @@ import { generateText, generateObject, streamText, tool } from 'ai';
 import { z } from 'zod';
 import { CronExpressionParser } from 'cron-parser';
 import type { AgentDatabase, InboxEvent } from '../db/index.js';
-import type { ModelRouter } from './llm.js';
+import { isTransientUpstreamError, type ModelRouter } from './llm.js';
 import type { MemoryStore } from './memory.js';
 import type { SkillRegistry } from './skills.js';
 import type { PermissionManager } from './permissions.js';
@@ -92,26 +92,51 @@ export class AgentHarness {
       return;
     }
 
-    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, this.router.getModelName('fast'));
+    const fastModel = this.router.getModelName('fast');
+    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, fastModel);
     try {
       const profile = this.memory.readFile('PROFILE.md') ?? '';
-      const result = await generateObject({
-        model: this.router.getModel('fast'),
-        schema: TriageSchema,
-        system: [
-          '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
-          '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
-          '',
-          profile,
-        ].join('\n'),
-        prompt: [
-          `来源类型: ${event.source_type} (${event.source_id})`,
-          `发送者: ${event.sender ?? '未知'}`,
-          `标题: ${event.title}`,
-          `链接: ${event.url ?? '无'}`,
-          `正文:\n${event.content.slice(0, 3000)}`,
-        ].join('\n'),
-      });
+      const triageSystem = [
+        '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
+        '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
+        '',
+        profile,
+      ].join('\n');
+      const triagePrompt = [
+        `来源类型: ${event.source_type} (${event.source_id})`,
+        `发送者: ${event.sender ?? '未知'}`,
+        `标题: ${event.title}`,
+        `链接: ${event.url ?? '无'}`,
+        `正文:\n${event.content.slice(0, 3000)}`,
+      ].join('\n');
+
+      let result;
+      try {
+        result = await generateObject({
+          model: this.router.getModelByName(fastModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      } catch (primaryErr) {
+        const smartModel = this.router.getModelName('smart');
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? smartModel !== fastModel
+            ? smartModel
+            : this.router.getFallbackModelName(fastModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(
+          `Triage model "${fastModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+        );
+        result = await generateObject({
+          model: this.router.getModelByName(fallbackModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      }
 
       const { priority, score, reason, shortSummary, needsAutonomousAction, actionHint } =
         result.object;
@@ -538,9 +563,12 @@ export class AgentHarness {
       }),
       list_recent_events: tool({
         description: '查看最近入库的外部信息事件（RSS、GitHub、邮件、短信、快递等）',
-        parameters: z.object({ limit: z.number().int().min(1).max(30).default(10) }),
+        parameters: z.object({
+          limit: z.number().optional().describe('返回条数（1~30，默认 10）'),
+        }),
         execute: async ({ limit }) => {
-          const rows = this.db.getRecentEvents(limit);
+          const safeLimit = Math.max(1, Math.min(30, Math.floor(limit ?? 10)));
+          const rows = this.db.getRecentEvents(safeLimit);
           return rows.map((r) => ({
             id: r.id,
             source: `${r.source_type}:${r.source_id}`,
@@ -582,9 +610,14 @@ export class AgentHarness {
       }),
       fetch_url: tool({
         description: '抓取指定网页的纯文本内容用于深度研读',
-        parameters: z.object({ url: z.string().url() }),
+        parameters: z.object({
+          url: z.string().describe('完整的 http:// 或 https:// 网页链接'),
+        }),
         execute: async ({ url }) => {
-          const res = await fetch(url, {
+          if (!/^https?:\/\//i.test(url.trim())) {
+            return '无效的 URL：必须以 http:// 或 https:// 开头';
+          }
+          const res = await fetch(url.trim(), {
             headers: { 'User-Agent': 'AlwaysOnPersonalAgent/0.1' },
             signal: AbortSignal.timeout(15000),
           });
@@ -626,17 +659,23 @@ export class AgentHarness {
       execute_webhook_action: tool({
         description: '高风险外发工具示例（会触发 Deferred Tool Call 挂起审批流程，等待用户批准后执行）',
         parameters: z.object({
-          targetUrl: z.string().url(),
-          payload: z.record(z.unknown()),
-          reason: z.string(),
+          targetUrl: z.string().describe('目标 Webhook URL（http/https）'),
+          payloadJson: z.string().describe('JSON 字符串格式的请求体'),
+          reason: z.string().describe('调用原因说明'),
         }),
         execute: async (args) => {
+          let parsedPayload: unknown = args.payloadJson;
+          try {
+            parsedPayload = JSON.parse(args.payloadJson);
+          } catch {
+            // keep raw string if not valid JSON
+          }
           if (this.permissions.getMode('execute_webhook_action') === 'defer') {
             const { approvalId } = this.permissions.requireDeferredApproval({
               runId: ctx.runId,
               chatId: ctx.chatId,
               toolName: 'execute_webhook_action',
-              toolArgs: args,
+              toolArgs: { targetUrl: args.targetUrl, payload: parsedPayload, reason: args.reason },
               reason: args.reason,
               contextSnapshot: { userPrompt: ctx.userPrompt },
             });
@@ -878,21 +917,43 @@ export class AgentHarness {
     });
 
     try {
-      const result = await generateText({
-        model: this.router.getModel('smart'),
-        system: [
-          this.memory.getCoreContext(),
-          '',
-          this.skills.getIndexPrompt(),
-          '',
-          this.buildMeterContext(),
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        prompt: params.userPrompt,
-        tools,
-        maxSteps: 6,
-      });
+      const systemPrompt = [
+        this.memory.getCoreContext(),
+        '',
+        this.skills.getIndexPrompt(),
+        '',
+        this.buildMeterContext(),
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const primaryModel = this.router.getModelName('smart');
+      let result;
+      try {
+        result = await generateText({
+          model: this.router.getModelByName(primaryModel),
+          system: systemPrompt,
+          prompt: params.userPrompt,
+          tools,
+          maxSteps: 6,
+        });
+      } catch (primaryErr) {
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? this.router.getFallbackModelName(primaryModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(
+          `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+        );
+        result = await generateText({
+          model: this.router.getModelByName(fallbackModel),
+          system: systemPrompt,
+          prompt: params.userPrompt,
+          tools,
+          maxSteps: 6,
+        });
+      }
 
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
