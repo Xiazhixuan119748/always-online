@@ -312,7 +312,7 @@ export class AgentHarness {
     if (approvalMatch) {
       const decision = approvalMatch[1].toLowerCase() === 'approve' ? 'approved' : 'rejected';
       const approvalId = approvalMatch[2];
-      await this.processApprovalDecision(approvalId, decision, chatId, channel);
+      await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
       this.db.markEventStatus(event.id, 'done');
       return;
     }
@@ -335,7 +335,7 @@ export class AgentHarness {
     const channel = (meta.channel as string | undefined) || 'feishu';
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
 
-    await this.processApprovalDecision(approvalId, decision, chatId, channel);
+    await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
     this.db.markEventStatus(event.id, 'done');
   }
 
@@ -343,7 +343,8 @@ export class AgentHarness {
     approvalId: string,
     decision: 'approved' | 'rejected',
     chatId?: string,
-    channel = 'feishu'
+    channel = 'feishu',
+    triggerEvent?: InboxEvent
   ) {
     const row = this.db.getApproval(approvalId);
     if (!row) {
@@ -417,21 +418,47 @@ export class AgentHarness {
     if (row.tool_name === 'run_cli') {
       try {
         const args = JSON.parse(row.tool_args) as { tool: AllowedCliTool; args: string[] };
+        const snapshot = row.context_snapshot
+          ? (JSON.parse(row.context_snapshot) as { userPrompt?: string; sessionId?: string })
+          : {};
         const res = await executeAllowedCli(args.tool, args.args);
+        const rawOut = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
+          sessionId: snapshot.sessionId,
           urgency: 'immediate',
           title: `✅ 已执行 CLI：${args.tool} ${args.args.join(' ')}`,
-          body: res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`,
+          body: rawOut,
         });
+
+        // Resume the agent loop so multi-step tasks continue after approval instead of stopping halfway
+        if (this.router.isConfigured() && snapshot.userPrompt && triggerEvent) {
+          await this.runInteractiveLoop({
+            event: { ...triggerEvent, session_id: snapshot.sessionId ?? triggerEvent.session_id },
+            channel,
+            chatId: row.chat_id ?? chatId,
+            userPrompt: [
+              `【审批后继续执行】`,
+              `用户原始请求：${snapshot.userPrompt}`,
+              `刚刚已批准并执行命令：\`${args.tool} ${args.args.join(' ')}\`（exitCode=${res.exitCode}）`,
+              `命令输出：\n${rawOut.slice(0, 3500)}`,
+              '',
+              '请根据用户原始请求判断：如果任务还差后续步骤（例如刚才只是查参数/准备步骤，还没真正完成创建/发送），请立刻继续调用工具把事情做完；如果已经完成，请用简洁中文向用户汇报最终结果（包含链接或关键信息）。',
+            ].join('\n'),
+            urgency: 'immediate',
+            replyTitle: '🤖 Personal Agent',
+          });
+        }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
           urgency: 'immediate',
           title: `❌ CLI 执行失败`,
-          body: err instanceof Error ? err.message : String(err),
+          body: msg,
         });
       }
       return;
@@ -548,7 +575,7 @@ export class AgentHarness {
               toolName: 'run_cli',
               toolArgs: { tool: cliTool, args },
               reason: `${reason}（${check.reason}）`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
@@ -683,7 +710,7 @@ export class AgentHarness {
               toolName: 'make_phone_call',
               toolArgs: args,
               reason: `代拨电话给「${args.calleeName}」(${args.phoneNumber})：${args.taskPrompt}`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
