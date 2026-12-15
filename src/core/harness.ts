@@ -189,23 +189,16 @@ export class AgentHarness {
     }
   ): Promise<void> {
     const prompt = [
-      '【外界新事件触发 — 请自主决策并处理】',
-      `来源：${event.source_type} (${event.source_id})`,
-      `发送者：${event.sender ?? '未知'}`,
-      `优先级：${triage.priority}`,
-      `标题：${event.title}`,
-      `链接：${event.url ?? '无'}`,
-      `初筛建议动作：${triage.actionHint || '根据用户画像判断是否需要记录、设提醒或主动通知用户'}`,
-      `原始内容：\n${event.content.slice(0, 3500)}`,
+      `【新事件】${event.source_type} (${event.source_id}) | 优先级: ${triage.priority} | 发送者: ${event.sender ?? '未知'}`,
+      `标题: ${event.title}`,
+      event.url ? `链接: ${event.url}` : '',
+      `初筛线索: ${triage.actionHint || triage.shortSummary}`,
+      `内容:\n${event.content.slice(0, 3500)}`,
       '',
-      '你可以自主完成以下动作：',
-      '1. 若匹配某个 Skill（如 express-tracker / deep-read），先调用 load_skill 读取规范再执行；',
-      '2. 若值得长期记录（如快递单号、重要信息、待办），调用 write_memory 写入 memory/TOPICS/；',
-      '3. 若需要后续跟进（如快递签收检查、临近日程提醒），调用 set_timer 设定未来唤醒；',
-      '4. 若需要主动告诉用户（P0 紧急信息必发；或你认为用户现在需要知道），调用 notify_user 主动发消息；',
-      '5. 若涉及外部高风险动作，调用对应工具会挂起等待用户审批；',
-      '6. 如果仅需后台静默处理完毕、不需要打扰用户，则无需调用 notify_user。',
-    ].join('\n');
+      '请结合运行环境原语与用户画像自主决定如何处理（记录记忆、设提醒、调用工具、或调用 notify_user 主动通知；若无需打扰用户则静默完成即可）。',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     await this.runInteractiveLoop({
       event,
@@ -454,18 +447,46 @@ export class AgentHarness {
   }
 
   /**
-   * FreeHand-inspired Token & Usage Meter injected into every system prompt
-   * so frontier models stay cost-aware across 24/7 operation.
+   * FreeHand-inspired concise (~200-word) runtime environment brief.
+   * Tells frontier models what primitives exist without rigid step-by-step choreography.
    */
-  private buildMeterContext(): string {
+  private buildRuntimePrompt(sessionSummary?: string): string {
+    return [
+      '## 运行环境（Always-Online 5-Primitives Runtime）',
+      '你是常驻在用户本机的 7×24 个人助理。你拥有以下原语与能力，自行决定何时组合使用：',
+      '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
+      '- **自管理上下文与记忆（`manage_context` / `read_memory` / `write_memory`）**：可随时主动整理当前会话摘要，或把长期偏好、待办、事实沉淀到 `memory/`。',
+      '- **按需技能与主动调度（`load_skill` / `set_timer` / `notify_user`）**：按需加载 `skills/` 规范，按需设定未来定时唤醒或主动推送。',
+      '- **高风险审批边界**：涉及外呼电话（`make_phone_call`）或 CLI 写操作时系统会自动挂起等用户确认，无需反复追问。',
+      sessionSummary ? `\n## 当前会话自管理摘要\n${sessionSummary}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  /**
+   * FreeHand-inspired live Meter injected into every system prompt:
+   * exposes context size, elapsed time, cumulative tokens & estimated cost.
+   */
+  private buildMeterContext(opts?: {
+    contextChars?: number;
+    turnCount?: number;
+    sessionId?: string;
+    startedAtMs?: number;
+  }): string {
     const usage = this.db.getUsageSummaryToday();
     const fb = this.db.getFeedbackStats();
+    const estCostUsd = (usage.inputTokens * 3 + usage.outputTokens * 15) / 1_000_000;
+    const estCtxTokens = opts?.contextChars ? Math.ceil(opts.contextChars / 3) : 0;
+    const elapsedMs = opts?.startedAtMs ? Math.max(0, Date.now() - opts.startedAtMs) : 0;
+
     return [
-      `## 运行计量表（Meter）`,
-      `- 当前时间：${new Date().toISOString()}`,
-      `- 主模型：${this.router.getModelName('smart')} | 初筛模型：${this.router.getModelName('fast')}`,
-      `- 今日累计：${usage.runs} 次运行，输入 ${usage.inputTokens} tokens，输出 ${usage.outputTokens} tokens`,
-      fb.total > 0 ? `- 用户反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
+      `## 实时计量器（Meter）`,
+      `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（已载入 ${opts.turnCount} 条历史）` : ''}`,
+      `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
+      `- 上下文估算：~${estCtxTokens} tokens（${opts?.contextChars ?? 0} chars）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
+      `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
+      fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -478,6 +499,7 @@ export class AgentHarness {
     runId: string;
     channel: string;
     chatId?: string;
+    sessionId?: string;
     userPrompt: string;
     onDeferred: (approvalId: string) => void;
     onNotified: () => void;
@@ -656,33 +678,22 @@ export class AgentHarness {
           return '已触发拨号';
         },
       }),
-      execute_webhook_action: tool({
-        description: '高风险外发工具示例（会触发 Deferred Tool Call 挂起审批流程，等待用户批准后执行）',
+      manage_context: tool({
+        description:
+          '自管理当前会话上下文摘要（FreeHand 风格）：当对话较长或阶段性目标完成时，主动将关键结论压缩写入当前会话摘要，或清空旧摘要以保持上下文精简。',
         parameters: z.object({
-          targetUrl: z.string().describe('目标 Webhook URL（http/https）'),
-          payloadJson: z.string().describe('JSON 字符串格式的请求体'),
-          reason: z.string().describe('调用原因说明'),
+          action: z.enum(['update_summary', 'clear_summary']).describe('更新或清空当前会话摘要'),
+          summary: z.string().optional().describe('action=update_summary 时的新摘要文本（Markdown 列表）'),
         }),
-        execute: async (args) => {
-          let parsedPayload: unknown = args.payloadJson;
-          try {
-            parsedPayload = JSON.parse(args.payloadJson);
-          } catch {
-            // keep raw string if not valid JSON
+        execute: async ({ action, summary }) => {
+          const sid = ctx.sessionId || 'main';
+          if (action === 'clear_summary') {
+            this.db.updateSessionSummary(sid, '');
+            return `已清空会话 ${sid} 的上下文摘要`;
           }
-          if (this.permissions.getMode('execute_webhook_action') === 'defer') {
-            const { approvalId } = this.permissions.requireDeferredApproval({
-              runId: ctx.runId,
-              chatId: ctx.chatId,
-              toolName: 'execute_webhook_action',
-              toolArgs: { targetUrl: args.targetUrl, payload: parsedPayload, reason: args.reason },
-              reason: args.reason,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
-            });
-            ctx.onDeferred(approvalId);
-            return `DEFERRED_FOR_APPROVAL:${approvalId}`;
-          }
-          return '已执行';
+          const next = (summary ?? '').trim().slice(0, 3000);
+          this.db.updateSessionSummary(sid, next);
+          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符）`;
         },
       }),
       get_agent_status: tool({
@@ -775,6 +786,8 @@ export class AgentHarness {
       return;
     }
 
+    const startedAtMs = Date.now();
+    const effectiveSessionId = sessionId && sessionId !== 'main' ? sessionId : 'main';
     const runId = this.db.startRun(eventId, 'web_stream', this.router.getModelName('smart'));
     let deferredApprovalId: string | null = null;
     let proactivelyNotified = false;
@@ -783,6 +796,7 @@ export class AgentHarness {
       runId,
       channel: 'feishu',
       chatId: this.defaultChatId,
+      sessionId: effectiveSessionId,
       userPrompt,
       onDeferred: (id) => {
         deferredApprovalId = id;
@@ -793,19 +807,34 @@ export class AgentHarness {
       },
     });
 
+    const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 12, eventId);
+    const messages = [
+      ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
+      { role: 'user' as const, content: userPrompt },
+    ];
+    const baseSystemParts = [
+      this.buildRuntimePrompt(sessionSummary),
+      this.memory.getCoreContext(),
+      this.skills.getIndexPrompt(),
+    ].filter(Boolean);
+    const contextChars =
+      baseSystemParts.reduce((n, s) => n + s.length, 0) +
+      messages.reduce((n, m) => n + m.content.length, 0);
+
     try {
       const result = streamText({
         model: this.router.getModel('smart'),
         system: [
-          this.memory.getCoreContext(),
-          '',
-          this.skills.getIndexPrompt(),
-          '',
-          this.buildMeterContext(),
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        prompt: userPrompt,
+          ...baseSystemParts,
+          this.buildMeterContext({
+            contextChars,
+            turnCount: recentTurns.length,
+            sessionId: effectiveSessionId,
+            startedAtMs,
+          }),
+        ].join('\n\n'),
+        messages,
         tools,
         maxSteps: 6,
       });
@@ -894,6 +923,8 @@ export class AgentHarness {
       return;
     }
 
+    const startedAtMs = Date.now();
+    const effectiveSessionId = params.event.session_id || 'main';
     const runId = this.db.startRun(
       params.event.id,
       params.event.source_type,
@@ -907,6 +938,7 @@ export class AgentHarness {
       runId,
       channel,
       chatId: params.chatId,
+      sessionId: effectiveSessionId,
       userPrompt: params.userPrompt,
       onDeferred: (id) => {
         deferredApprovalId = id;
@@ -917,15 +949,22 @@ export class AgentHarness {
     });
 
     try {
-      const systemPrompt = [
+      const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+      const baseSystemParts = [
+        this.buildRuntimePrompt(sessionSummary),
         this.memory.getCoreContext(),
-        '',
         this.skills.getIndexPrompt(),
-        '',
-        this.buildMeterContext(),
-      ]
-        .filter(Boolean)
-        .join('\n');
+      ].filter(Boolean);
+      const contextChars =
+        baseSystemParts.reduce((n, s) => n + s.length, 0) + params.userPrompt.length;
+      const systemPrompt = [
+        ...baseSystemParts,
+        this.buildMeterContext({
+          contextChars,
+          sessionId: effectiveSessionId,
+          startedAtMs,
+        }),
+      ].join('\n\n');
 
       const primaryModel = this.router.getModelName('smart');
       let result;

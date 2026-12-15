@@ -254,6 +254,7 @@ export class AgentDatabase {
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
+        summary TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -268,6 +269,11 @@ export class AgentDatabase {
     }
     try {
       this.db.exec(`ALTER TABLE outbox ADD COLUMN session_id TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN summary TEXT;`);
     } catch {
       // column already exists
     }
@@ -634,6 +640,90 @@ export class AgentDatabase {
   deleteSession(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
+  }
+
+  getSessionSummary(id: string): string {
+    const key = id || 'main';
+    const row = this.db
+      .prepare(`SELECT summary FROM sessions WHERE id = ?`)
+      .get(key) as { summary: string | null } | undefined;
+    return row?.summary ?? '';
+  }
+
+  updateSessionSummary(id: string, summary: string) {
+    const key = id || 'main';
+    const now = new Date().toISOString();
+    const existing = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(key);
+    if (!existing) {
+      const title = key === 'main' ? '主对话' : '新对话';
+      this.db
+        .prepare(`INSERT INTO sessions (id, title, summary, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(key, title, summary, now, now);
+    } else {
+      this.db
+        .prepare(`UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?`)
+        .run(summary, now, key);
+    }
+  }
+
+  getSessionRecentTurns(
+    sessionId?: string,
+    limit = 12,
+    excludeEventId?: string
+  ): Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> {
+    const isMain = !sessionId || sessionId === 'main';
+    const userRows = (
+      isMain
+        ? this.db
+            .prepare(
+              `SELECT id, content, created_at FROM event_inbox
+               WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                 AND session_id IS NULL
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(limit)
+        : this.db
+            .prepare(
+              `SELECT id, content, created_at FROM event_inbox
+               WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                 AND session_id = ?
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(sessionId, limit)
+    ) as Array<{ id: string; content: string; created_at: string }>;
+
+    const assistantRows = (
+      isMain
+        ? this.db
+            .prepare(
+              `SELECT title, body, created_at FROM outbox
+               WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%'
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(limit)
+        : this.db
+            .prepare(
+              `SELECT title, body, created_at FROM outbox
+               WHERE session_id = ? AND title NOT LIKE '%Watchdog%'
+               ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(sessionId, limit)
+    ) as Array<{ title: string; body: string; created_at: string }>;
+
+    const turns: Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> = [
+      ...userRows
+        .filter((r) => !excludeEventId || r.id !== excludeEventId)
+        .map((r) => ({ role: 'user' as const, content: r.content, createdAt: r.created_at })),
+      ...assistantRows.map((r) => ({
+        role: 'assistant' as const,
+        content: r.title && r.title !== '🤖 Personal Agent' ? `${r.title}\n${r.body}` : r.body,
+        createdAt: r.created_at,
+      })),
+    ];
+
+    return turns
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-limit);
   }
 
   // === Timers ===
