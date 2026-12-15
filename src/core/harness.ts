@@ -564,6 +564,19 @@ export class AgentHarness {
           return this.memory.readFile(path) ?? `文件 ${path} 不存在`;
         },
       }),
+      search_memory: tool({
+        description: '按关键词全文检索 memory/ 目录下所有长期记忆文件（PROFILE.md 与 TOPICS/*.md），解决跨文件隐性记忆召回',
+        parameters: z.object({
+          query: z.string().describe('要检索的关键词或实体名称'),
+          limit: z.number().optional().describe('最多返回条数（默认 5）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const safeLimit = Math.max(1, Math.min(20, Math.floor(limit ?? 5)));
+          const hits = this.memory.searchMemory(query, safeLimit);
+          if (hits.length === 0) return `未在长期记忆中检索到与「${query}」相关的内容`;
+          return JSON.stringify(hits);
+        },
+      }),
       write_memory: tool({
         description: '写入或追加内容到 memory/ 目录下的记忆文件（如更新用户兴趣画像或记录长期笔记）',
         parameters: z.object({
