@@ -1061,6 +1061,14 @@ export class AgentDatabase {
     stats: { inputTokens?: number; outputTokens?: number; summary?: string }
   ) {
     const now = new Date().toISOString();
+    const safeInputTokens =
+      typeof stats.inputTokens === 'number' && Number.isFinite(stats.inputTokens)
+        ? Math.max(0, Math.round(stats.inputTokens))
+        : 0;
+    const safeOutputTokens =
+      typeof stats.outputTokens === 'number' && Number.isFinite(stats.outputTokens)
+        ? Math.max(0, Math.round(stats.outputTokens))
+        : 0;
     this.db
       .prepare(
         `UPDATE runs
@@ -1069,8 +1077,8 @@ export class AgentDatabase {
       )
       .run(
         status,
-        stats.inputTokens ?? 0,
-        stats.outputTokens ?? 0,
+        safeInputTokens,
+        safeOutputTokens,
         stats.summary ?? null,
         now,
         id
