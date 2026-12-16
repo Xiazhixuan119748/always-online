@@ -108,6 +108,18 @@ export interface ConnectorHealthRow {
   updated_at: string;
 }
 
+export interface SessionSummaryNode {
+  id: string;
+  session_id: string;
+  level: 1 | 2;
+  content: string;
+  start_at: string | null;
+  end_at: string | null;
+  turn_count: number;
+  archived: number;
+  created_at: string;
+}
+
 /**
  * Persistent SQLite store implementing Anthropic's 5 Always-On Agent primitives:
  * 1. event_inbox        (durable, idempotent ingress queue)
@@ -266,6 +278,20 @@ export class AgentDatabase {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS session_summaries (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        level INTEGER NOT NULL CHECK (level IN (1, 2)),
+        content TEXT NOT NULL,
+        start_at TEXT,
+        end_at TEXT,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_summaries_sess
+        ON session_summaries(session_id, level, archived, created_at);
     `);
 
     // Safe additive migrations for existing databases
@@ -769,6 +795,160 @@ export class AgentDatabase {
         )
         .run(summary, summarizedUntilAt, now, key);
     }
+  }
+
+  // === Hierarchical Session Summaries (L1 immutable chunks -> L2 stage rollups) ===
+  insertSessionSummaryNode(params: {
+    sessionId: string;
+    level: 1 | 2;
+    content: string;
+    startAt?: string | null;
+    endAt?: string | null;
+    turnCount?: number;
+  }): string {
+    const key = params.sessionId || 'main';
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO session_summaries (
+           id, session_id, level, content, start_at, end_at, turn_count, archived, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(
+        id,
+        key,
+        params.level,
+        params.content.trim(),
+        params.startAt ?? null,
+        params.endAt ?? null,
+        params.turnCount ?? 0,
+        now
+      );
+    return id;
+  }
+
+  listActiveSessionSummaryNodes(sessionId: string): SessionSummaryNode[] {
+    const key = sessionId || 'main';
+    return this.db
+      .prepare(
+        `SELECT * FROM session_summaries
+         WHERE session_id = ? AND archived = 0
+         ORDER BY level DESC, created_at ASC`
+      )
+      .all(key) as unknown as SessionSummaryNode[];
+  }
+
+  listActiveL1SummaryNodes(sessionId: string): SessionSummaryNode[] {
+    const key = sessionId || 'main';
+    return this.db
+      .prepare(
+        `SELECT * FROM session_summaries
+         WHERE session_id = ? AND level = 1 AND archived = 0
+         ORDER BY created_at ASC`
+      )
+      .all(key) as unknown as SessionSummaryNode[];
+  }
+
+  archiveSessionSummaryNodes(ids: string[]) {
+    if (ids.length === 0) return;
+    const stmt = this.db.prepare(`UPDATE session_summaries SET archived = 1 WHERE id = ?`);
+    for (const id of ids) {
+      stmt.run(id);
+    }
+  }
+
+  clearSessionSummaryNodes(sessionId: string) {
+    const key = sessionId || 'main';
+    this.db.prepare(`DELETE FROM session_summaries WHERE session_id = ?`).run(key);
+  }
+
+  /**
+   * Drill-down search across ALL L1/L2 summary nodes (including archived L1 chunks)
+   * so fine-grained historical details remain recoverable even after L2 rollup.
+   */
+  searchSessionSummaryNodes(
+    sessionId: string,
+    query: string,
+    limit = 5
+  ): Array<{
+    id: string;
+    level: 1 | 2;
+    archived: boolean;
+    startAt: string | null;
+    endAt: string | null;
+    content: string;
+    score: number;
+  }> {
+    const key = sessionId || 'main';
+    const cleaned = query.trim().toLowerCase();
+    if (!cleaned) return [];
+    const terms = cleaned.split(/\s+/).filter(Boolean);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM session_summaries WHERE session_id = ? ORDER BY created_at DESC`
+      )
+      .all(key) as unknown as SessionSummaryNode[];
+
+    const hits: Array<{
+      id: string;
+      level: 1 | 2;
+      archived: boolean;
+      startAt: string | null;
+      endAt: string | null;
+      content: string;
+      score: number;
+    }> = [];
+
+    for (const r of rows) {
+      const lower = r.content.toLowerCase();
+      let score = 0;
+      if (lower.includes(cleaned)) score += 10;
+      for (const t of terms) {
+        if (lower.includes(t)) score += 3;
+      }
+      if (score > 0) {
+        hits.push({
+          id: r.id,
+          level: r.level,
+          archived: r.archived === 1,
+          startAt: r.start_at,
+          endAt: r.end_at,
+          content: r.content,
+          score,
+        });
+      }
+    }
+    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /**
+   * Format active hierarchical summaries (L2 stage rollups first, then append-only L1 chunks)
+   * for prompt injection. Preserves prefix immutability for Prompt Cache hits.
+   */
+  formatHierarchicalSummary(sessionId: string): string {
+    const nodes = this.listActiveSessionSummaryNodes(sessionId);
+    if (nodes.length === 0) {
+      return this.getSessionSummary(sessionId);
+    }
+    const l2Nodes = nodes.filter((n) => n.level === 2);
+    const l1Nodes = nodes.filter((n) => n.level === 1);
+    const sections: string[] = [];
+    if (l2Nodes.length > 0) {
+      sections.push(
+        '### 阶段总览（L2 元摘要）\n' +
+          l2Nodes.map((n, i) => `**[L2-${i + 1}]** ${n.content}`).join('\n\n')
+      );
+    }
+    if (l1Nodes.length > 0) {
+      sections.push(
+        '### 近期分块摘要（L1 不可变块）\n' +
+          l1Nodes
+            .map((n, i) => `**[L1-${i + 1} · ${n.turn_count || '?'}条]** ${n.content}`)
+            .join('\n\n')
+      );
+    }
+    return sections.join('\n\n');
   }
 
   /**

@@ -387,4 +387,46 @@ describe('Always-Online 5 Primitives', () => {
     assert.equal(usage.inputTokens, 0);
     assert.equal(usage.outputTokens, 0);
   });
+
+  it('12. Hierarchical session summaries: immutable L1 append, L2 rollup, and archived L1 drill-down', () => {
+    db = new AgentDatabase(':memory:');
+    const sess = db.createSession('层级摘要会话');
+
+    const ids: string[] = [];
+    for (let i = 1; i <= 4; i++) {
+      ids.push(
+        db.insertSessionSummaryNode({
+          sessionId: sess.id,
+          level: 1,
+          content: `阶段${i}要点：预算上限 ¥${i * 1000}，关键单号 ORD_${i}00。`,
+          turnCount: 12,
+        })
+      );
+    }
+
+    assert.equal(db.listActiveL1SummaryNodes(sess.id).length, 4);
+    const beforeRollup = db.formatHierarchicalSummary(sess.id);
+    assert.ok(beforeRollup.includes('近期分块摘要（L1 不可变块）'));
+    assert.ok(beforeRollup.includes('ORD_100'));
+
+    // Simulate L2 rollup archiving the 4 L1 chunks
+    db.insertSessionSummaryNode({
+      sessionId: sess.id,
+      level: 2,
+      content: '全局总览：已完成 4 个阶段需求确认，最终预算按阶段 4 执行。',
+      turnCount: 48,
+    });
+    db.archiveSessionSummaryNodes(ids);
+
+    assert.equal(db.listActiveL1SummaryNodes(sess.id).length, 0);
+    const afterRollup = db.formatHierarchicalSummary(sess.id);
+    assert.ok(afterRollup.includes('阶段总览（L2 元摘要）'));
+    assert.ok(!afterRollup.includes('ORD_100'));
+
+    // Drill-down search still recalls fine-grained detail from archived L1 chunk!
+    const drillHits = db.searchSessionSummaryNodes(sess.id, 'ORD_100', 5);
+    assert.equal(drillHits.length, 1);
+    assert.equal(drillHits[0].level, 1);
+    assert.equal(drillHits[0].archived, true);
+  });
 });

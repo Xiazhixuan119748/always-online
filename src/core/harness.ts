@@ -1111,7 +1111,7 @@ export class AgentHarness {
       }),
       manage_context: tool({
         description:
-          '主动整理当前会话上下文摘要：当对话阶段性完成或需要切换重点时，可将关键结论写入会话摘要并自动推进压缩游标（若模型未主动调用，系统会在高水位 Token 时自动后台兜底压缩）。',
+          '主动整理当前会话上下文摘要：当对话阶段性完成或需要切换重点时，可将关键结论追加为一条不可变 L1 分块摘要并自动推进压缩游标（若模型未主动调用，系统会在高水位 Token 时自动后台兜底生成 L1 并在满 4 块时合并为 L2）。',
         parameters: z.object({
           action: z.enum(['update_summary', 'clear_summary']).describe('更新或清空当前会话摘要'),
           summary: z.string().optional().describe('action=update_summary 时的新摘要文本（Markdown 列表）'),
@@ -1122,19 +1122,44 @@ export class AgentHarness {
             return `会话 ${sid} 正在后台压缩中，请稍后再试`;
           }
           if (action === 'clear_summary') {
+            this.db.clearSessionSummaryNodes(sid);
             this.db.updateSessionSummaryWithCursor(sid, '', null);
-            return `已清空会话 ${sid} 的上下文摘要并重置游标`;
+            return `已清空会话 ${sid} 的全部层级摘要并重置游标`;
           }
-          const next = (summary ?? '').trim().slice(0, 3000);
-          // Align cursor with low-watermark token budget & at least 4 latest verbatim turns
-          // so model-driven compaction and system fallback share the exact same boundary.
+          const next = (summary ?? '').trim().slice(0, 2000);
           const turns = this.db.getSessionRecentTurns(sid, 300);
           const { summarizedUntilAt: prevCursor } = this.db.getSessionContextState(sid);
           const { low } = this.getWatermarks();
           const plan = computeCompactionPlan(turns, 1, low, 4);
           const nextCursor = plan.newCursorAt ?? prevCursor;
-          this.db.updateSessionSummaryWithCursor(sid, next, nextCursor);
-          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，已保留最新 ${plan.retainedTurns.length} 条原文并同步游标）`;
+          if (next) {
+            this.db.insertSessionSummaryNode({
+              sessionId: sid,
+              level: 1,
+              content: next,
+              startAt: plan.turnsToCompact[0]?.createdAt ?? null,
+              endAt: plan.newCursorAt,
+              turnCount: plan.turnsToCompact.length,
+            });
+          }
+          const formatted = this.db.formatHierarchicalSummary(sid);
+          this.db.updateSessionSummaryWithCursor(sid, formatted, nextCursor);
+          return `已追加会话 ${sid} 的 L1 分块摘要（${next.length} 字符，已保留最新 ${plan.retainedTurns.length} 条原文并同步游标）`;
+        },
+      }),
+      search_session_summaries: tool({
+        description:
+          '按关键词回溯检索当前会话的历史层级摘要（包含已归档的早期 L1 分块摘要），当 L2 全局总览颗粒度过粗需要查早期细节时调用。',
+        parameters: z.object({
+          query: z.string().describe('要回溯查询的关键词、数字、单号或事件名称'),
+          limit: z.number().optional().describe('最多返回条数（默认 5）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const sid = ctx.sessionId || 'main';
+          const safeLimit = Math.max(1, Math.min(10, Math.floor(limit ?? 5)));
+          const hits = this.db.searchSessionSummaryNodes(sid, query, safeLimit);
+          if (hits.length === 0) return `未在当前会话的历史分层摘要中检索到「${query}」`;
+          return JSON.stringify(hits);
         },
       }),
       get_agent_status: tool({
@@ -1248,7 +1273,7 @@ export class AgentHarness {
       },
     });
 
-    const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+    const sessionSummary = this.db.formatHierarchicalSummary(effectiveSessionId);
     const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 300, eventId);
     const messages = [
       ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
@@ -1419,7 +1444,7 @@ export class AgentHarness {
     });
 
     try {
-      const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+      const sessionSummary = this.db.formatHierarchicalSummary(effectiveSessionId);
       const recentTurns = params.autonomousMode
         ? []
         : this.db.getSessionRecentTurns(effectiveSessionId, 300, params.event.id);
@@ -1566,32 +1591,30 @@ export class AgentHarness {
   ): Promise<void> {
     if (!plan.newCursorAt || plan.turnsToCompact.length === 0) return;
 
-    const { summary: existingSummary } = this.db.getSessionContextState(sessionId);
     const fastModel = this.router.getModelName('fast');
-    const runId = this.db.startRun(null, 'context_compact', fastModel);
+    const runId = this.db.startRun(null, 'context_compact_l1', fastModel);
 
     const transcript = plan.turnsToCompact
       .map((t, i) => `[${i + 1}] ${t.role === 'user' ? '用户' : '助理'}: ${t.content.slice(0, 1200)}`)
       .join('\n\n');
 
-    const prompt = [
-      existingSummary ? `【已有历史摘要】\n${existingSummary}\n` : '',
-      `【待合并压缩的早期对话（共 ${plan.turnsToCompact.length} 条）】\n${transcript}`,
+    // L1: Independently compress ONLY the newly evicted batch into an immutable chunk
+    // (never rewriting older L1 chunks -> eliminates telephone-game decay & preserves Prompt Cache)
+    const l1Prompt = [
+      `【待独立压缩的早期对话片段（共 ${plan.turnsToCompact.length} 条）】`,
+      transcript,
       '',
-      '请将「已有历史摘要」与「待合并压缩的早期对话」融合为一份简洁、高密度的中文结构化摘要（不超过 800 字）：',
+      '请将以上片段浓缩为一条独立的中文 L1 分块摘要（不超过 450 字）：',
       '1. 必须精确保留所有硬约束：具体数字、预算、日期、ID/单号、禁止/审批规则、用户偏好；',
-      '2. 保留已完成结论与尚未完结的待办事项；',
-      '3. 去除客套寒暄与重复过程，严禁编造原文未出现的新事实。',
-    ]
-      .filter(Boolean)
-      .join('\n');
+      '2. 保留本阶段关键结论与未完结待办；',
+      '3. 去除寒暄重复，严禁编造原文未出现的新事实。',
+    ].join('\n');
 
-    try {
-      let res;
+    const callFastWithFallback = async (prompt: string) => {
       try {
-        res = await generateText({
+        return await generateText({
           model: this.router.getModelByName(fastModel),
-          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          system: '你是精准的层级对话压缩器，只提取真实事实与硬约束，严禁幻觉。',
           prompt,
         });
       } catch (primaryErr) {
@@ -1599,23 +1622,78 @@ export class AgentHarness {
           ? this.router.getFallbackModelName(fastModel)
           : null;
         if (!fallback) throw primaryErr;
-        res = await generateText({
+        return await generateText({
           model: this.router.getModelByName(fallback),
-          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          system: '你是精准的层级对话压缩器，只提取真实事实与硬约束，严禁幻觉。',
           prompt,
         });
       }
+    };
 
-      const nextSummary = res.text.trim().slice(0, 3000);
-      if (nextSummary) {
-        this.db.updateSessionSummaryWithCursor(sessionId, nextSummary, plan.newCursorAt);
+    try {
+      const res = await callFastWithFallback(l1Prompt);
+      const l1Content = res.text.trim().slice(0, 2000);
+      if (l1Content) {
+        this.db.insertSessionSummaryNode({
+          sessionId,
+          level: 1,
+          content: l1Content,
+          startAt: plan.turnsToCompact[0]?.createdAt ?? null,
+          endAt: plan.newCursorAt,
+          turnCount: plan.turnsToCompact.length,
+        });
+        const formatted = this.db.formatHierarchicalSummary(sessionId);
+        this.db.updateSessionSummaryWithCursor(sessionId, formatted, plan.newCursorAt);
       }
       this.db.finishRun(runId, 'completed', {
         inputTokens: res.usage?.promptTokens ?? 0,
         outputTokens: res.usage?.completionTokens ?? 0,
-        summary: `Compacted ${plan.turnsToCompact.length} msgs (~${plan.activeTokens} tok) -> cursor ${plan.newCursorAt}`,
+        summary: `L1 chunk created (${plan.turnsToCompact.length} msgs, ~${plan.activeTokens} tok) -> cursor ${plan.newCursorAt}`,
       });
-      log.info('Background context compacted', {
+
+      // L2 Rollup: once >= 4 unarchived L1 chunks accumulate, merge them into 1 L2 stage summary
+      // and mark those L1 chunks archived (still retained in SQLite for drill-down search).
+      const activeL1 = this.db.listActiveL1SummaryNodes(sessionId);
+      if (activeL1.length >= 4) {
+        const l2RunId = this.db.startRun(null, 'context_compact_l2', fastModel);
+        try {
+          const l2Prompt = [
+            `【待合并的 ${activeL1.length} 条连续 L1 分块摘要】`,
+            ...activeL1.map((n, idx) => `[L1-${idx + 1} (${n.turn_count}条)]\n${n.content}`),
+            '',
+            '请将上述分块摘要合并为一条精炼的 L2 阶段总览（不超过 600 字），保留跨阶段核心目标、最终决策、所有仍然有效的数字/日期/规则硬约束，去除已被后续推翻的过期细节。',
+          ].join('\n\n');
+          const l2Res = await callFastWithFallback(l2Prompt);
+          const l2Content = l2Res.text.trim().slice(0, 2500);
+          if (l2Content) {
+            this.db.insertSessionSummaryNode({
+              sessionId,
+              level: 2,
+              content: l2Content,
+              startAt: activeL1[0]?.start_at ?? null,
+              endAt: activeL1[activeL1.length - 1]?.end_at ?? null,
+              turnCount: activeL1.reduce((s, n) => s + (n.turn_count || 0), 0),
+            });
+            this.db.archiveSessionSummaryNodes(activeL1.map((n) => n.id));
+            const nextFormatted = this.db.formatHierarchicalSummary(sessionId);
+            this.db.updateSessionSummary(sessionId, nextFormatted);
+          }
+          this.db.finishRun(l2RunId, 'completed', {
+            inputTokens: l2Res.usage?.promptTokens ?? 0,
+            outputTokens: l2Res.usage?.completionTokens ?? 0,
+            summary: `L2 rollup merged ${activeL1.length} L1 chunks`,
+          });
+        } catch (l2Err) {
+          const l2Msg = l2Err instanceof Error ? l2Err.message : String(l2Err);
+          this.db.finishRun(l2RunId, 'failed', { summary: l2Msg });
+          log.warn('L2 hierarchical summary rollup failed (L1 chunks preserved)', {
+            sessionId,
+            error: l2Msg,
+          });
+        }
+      }
+
+      log.info('Hierarchical background context compacted', {
         sessionId,
         compactedTurns: plan.turnsToCompact.length,
         retainedTurns: plan.retainedTurns.length,
