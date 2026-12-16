@@ -1,6 +1,7 @@
 import type { AgentDatabase, OutboxRow } from '../db/index.js';
 import type { SourcesConfig } from '../config/index.js';
 import type { ChannelAdapter } from '../channels/types.js';
+import { loadRuntimeSettings } from '../core/settings.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('outbox-dispatcher');
@@ -57,7 +58,21 @@ export class OutboxDispatcher {
     let sentCount = 0;
 
     try {
-      const quiet = isWithinQuietHours(now, this.quietHours);
+      const hasSavedSettings = this.db
+        .listConnectorConfigs()
+        .some((c) => c.id === 'runtime-settings');
+      const effectiveQuiet = hasSavedSettings
+        ? (() => {
+            const s = loadRuntimeSettings(this.db);
+            return {
+              ...this.quietHours,
+              enabled: s.quietHoursEnabled,
+              start: s.quietHoursStart,
+              end: s.quietHoursEnd,
+            };
+          })()
+        : this.quietHours;
+      const quiet = isWithinQuietHours(now, effectiveQuiet);
       const pending = quiet
         ? this.db.getPendingOutbox('immediate')
         : this.db.getPendingOutbox();
