@@ -66,6 +66,16 @@ export function classifyCliCommand(tool: string, args: string[]): SafeCliClassif
   }
 
   const normalized = args.map((a) => a.toLowerCase().trim().replace(/^\+/, ''));
+
+  // Help/usage inspection flags (e.g. `lark-cli docs +create --help`) are strictly read-only
+  if (normalized.includes('--help') || normalized.includes('-h') || normalized[0] === 'help') {
+    return {
+      allowed: true,
+      isWrite: false,
+      reason: '只读帮助查询命令（--help / -h），自动放行',
+    };
+  }
+
   const hitWrite = normalized.find((token) =>
     WRITE_KEYWORDS.has(token) ||
     token.startsWith('--delete') ||
