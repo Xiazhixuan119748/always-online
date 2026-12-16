@@ -579,6 +579,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       <div class="header-actions">
         <button class="btn-ghost" onclick="startNewChat()">➕ 新对话</button>
         <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
+        <button class="btn-ghost" onclick="openSettings()">🎛️ 设置</button>
         <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
         <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
       </div>
@@ -1575,6 +1576,127 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     loadModels();
     loadHistory(true);
     setInterval(() => loadHistory(false), 2000);
+
+    async function openSettings() {
+      let modal = document.getElementById('settingsModal');
+      if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'settingsModal';
+        modal.className = 'modal-mask';
+        modal.style.display = 'none';
+        modal.onclick = (e) => { if (e.target === modal) closeSettings(); };
+        modal.innerHTML = \`
+          <div class="modal-card" style="max-width:560px;width:92%;padding:22px 24px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+              <h3 style="margin:0;font-size:17px">🎛️ 系统运行设置（即时生效）</h3>
+              <button class="btn-ghost" onclick="closeSettings()">✕</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:14px;font-size:13.5px">
+              <div style="padding:12px;border:1px solid #e5e7eb;border-radius:10px">
+                <div style="font-weight:600;margin-bottom:8px">📧 QQ Agent Mail 自动回复</div>
+                <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;cursor:pointer">
+                  <input type="checkbox" id="cfgAutoReplyEnabled" />
+                  <span>开启来信自动回复（非白名单走飞书/微信审批，自动防回环）</span>
+                </label>
+                <div style="color:#64748b;font-size:12px;margin-bottom:4px">信任白名单邮箱（免审批秒回，支持逗号/换行分隔及 *@domain.com 通配）：</div>
+                <textarea id="cfgAutoReplyWhitelist" rows="2" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-family:monospace;font-size:12.5px" placeholder="例如：lx-cs@foxmail.com, *@company.com"></textarea>
+              </div>
+
+              <div style="padding:12px;border:1px solid #e5e7eb;border-radius:10px">
+                <div style="font-weight:600;margin-bottom:8px">🧠 上下文双水位异步压缩（256K 模型）</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <label>
+                    <div style="color:#64748b;font-size:12px;margin-bottom:4px">高水位触发阈值 (Tokens)</div>
+                    <input type="number" id="cfgHighWatermark" min="4000" max="200000" step="1000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px" />
+                  </label>
+                  <label>
+                    <div style="color:#64748b;font-size:12px;margin-bottom:4px">低水位保留阈值 (Tokens)</div>
+                    <input type="number" id="cfgLowWatermark" min="1000" max="150000" step="1000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px" />
+                  </label>
+                </div>
+              </div>
+
+              <div style="padding:12px;border:1px solid #e5e7eb;border-radius:10px">
+                <div style="font-weight:600;margin-bottom:8px">🌙 静默免打扰 & 三级容错重试</div>
+                <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;cursor:pointer">
+                  <input type="checkbox" id="cfgQuietEnabled" />
+                  <span>开启静默时段（拦截非紧急推送，P0 告警与审批始终放行）</span>
+                </label>
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+                  <label>
+                    <div style="color:#64748b;font-size:12px;margin-bottom:4px">静默开始</div>
+                    <input type="time" id="cfgQuietStart" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px" />
+                  </label>
+                  <label>
+                    <div style="color:#64748b;font-size:12px;margin-bottom:4px">静默结束</div>
+                    <input type="time" id="cfgQuietEnd" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px" />
+                  </label>
+                  <label>
+                    <div style="color:#64748b;font-size:12px;margin-bottom:4px">DLQ 前最大重试</div>
+                    <input type="number" id="cfgMaxRetries" min="1" max="10" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px" />
+                  </label>
+                </div>
+              </div>
+
+              <div id="cfgMsg" style="font-size:12.5px;min-height:18px;color:#059669"></div>
+              <div style="display:flex;justify-content:flex-end;gap:10px">
+                <button class="btn-ghost" onclick="closeSettings()">取消</button>
+                <button class="send-btn" onclick="saveSettings()">💾 保存并生效</button>
+              </div>
+            </div>
+          </div>
+        \`;
+        document.body.appendChild(modal);
+      }
+      document.getElementById('cfgMsg').textContent = '';
+      modal.style.display = 'flex';
+      const res = await fetch('/api/v1/settings');
+      const data = await res.json();
+      if (data.settings) {
+        const s = data.settings;
+        document.getElementById('cfgAutoReplyEnabled').checked = !!s.autoReplyEnabled;
+        document.getElementById('cfgAutoReplyWhitelist').value = s.autoReplyWhitelist || '';
+        document.getElementById('cfgHighWatermark').value = s.contextHighWatermarkTokens;
+        document.getElementById('cfgLowWatermark').value = s.contextLowWatermarkTokens;
+        document.getElementById('cfgQuietEnabled').checked = !!s.quietHoursEnabled;
+        document.getElementById('cfgQuietStart').value = s.quietHoursStart || '23:00';
+        document.getElementById('cfgQuietEnd').value = s.quietHoursEnd || '08:00';
+        document.getElementById('cfgMaxRetries').value = s.maxEventRetries || 3;
+      }
+    }
+
+    function closeSettings() {
+      const modal = document.getElementById('settingsModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function saveSettings() {
+      const payload = {
+        autoReplyEnabled: document.getElementById('cfgAutoReplyEnabled').checked,
+        autoReplyWhitelist: document.getElementById('cfgAutoReplyWhitelist').value,
+        contextHighWatermarkTokens: Number(document.getElementById('cfgHighWatermark').value),
+        contextLowWatermarkTokens: Number(document.getElementById('cfgLowWatermark').value),
+        quietHoursEnabled: document.getElementById('cfgQuietEnabled').checked,
+        quietHoursStart: document.getElementById('cfgQuietStart').value,
+        quietHoursEnd: document.getElementById('cfgQuietEnd').value,
+        maxEventRetries: Number(document.getElementById('cfgMaxRetries').value),
+      };
+      const res = await fetch('/api/v1/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      const msgEl = document.getElementById('cfgMsg');
+      if (res.ok && data.ok) {
+        msgEl.style.color = '#059669';
+        msgEl.textContent = '✅ 设置已保存并即时生效！';
+        setTimeout(() => closeSettings(), 700);
+      } else {
+        msgEl.style.color = '#dc2626';
+        msgEl.textContent = '❌ 保存失败：' + (data.error || '未知错误');
+      }
+    }
   </script>
 </body>
 </html>`;

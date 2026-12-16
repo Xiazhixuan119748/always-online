@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { loadConfig } from './config/index.js';
 import { AgentDatabase } from './db/index.js';
+import { loadRuntimeSettings, syncSettingsToEnv } from './core/settings.js';
 import { ModelRouter } from './core/llm.js';
 import { MemoryStore } from './core/memory.js';
 import { SkillRegistry } from './core/skills.js';
@@ -25,6 +26,7 @@ async function main() {
   const config = loadConfig();
   const dbPath = path.join(config.env.DATA_DIR, 'agent.db');
   const db = new AgentDatabase(dbPath);
+  syncSettingsToEnv(loadRuntimeSettings(db));
 
   const router = new ModelRouter(config.env);
   const memory = new MemoryStore(config.env.MEMORY_DIR);

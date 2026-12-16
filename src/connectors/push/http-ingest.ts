@@ -38,6 +38,7 @@ import { getXhsStatus, isXhsConnected, launchXhsQrLogin, logoutXhs } from '../..
 import { getAgentMailStatus, startAgentMailLogin } from '../../auth/agent-mail.js';
 import { DASHBOARD_HTML } from '../../web/dashboard.js';
 import { USER_UI_HTML } from '../../web/user-ui.js';
+import { loadRuntimeSettings, saveRuntimeSettings, type RuntimeSettings } from '../../core/settings.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('http-ingest');
@@ -700,6 +701,19 @@ export class HttpIngestServer {
         const provider = oauthDelMatch[1] as OAuthProviderId;
         this.db.deleteOAuthToken(provider);
         this.sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // === Runtime Settings (Live-Effective, Persisted in SQLite) ===
+      if (req.method === 'GET' && pathname === '/api/v1/settings') {
+        this.sendJson(res, 200, { ok: true, settings: loadRuntimeSettings(this.db) });
+        return;
+      }
+
+      if (req.method === 'PUT' && pathname === '/api/v1/settings') {
+        const body = (await this.readJsonBody(req)) as Partial<RuntimeSettings>;
+        const saved = saveRuntimeSettings(this.db, body);
+        this.sendJson(res, 200, { ok: true, settings: saved });
         return;
       }
 

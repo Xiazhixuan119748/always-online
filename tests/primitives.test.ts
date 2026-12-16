@@ -11,6 +11,7 @@ import { TimerDaemon } from '../src/runtime/timer-daemon.js';
 import { OutboxDispatcher, isWithinQuietHours } from '../src/runtime/outbox-dispatcher.js';
 import { computeCompactionPlan, evaluateZeroTokenUrgentFallback } from '../src/core/harness.js';
 import { evaluateAgentMailAutoReplyPolicy } from '../src/tools/agent-mail-reply.js';
+import { loadRuntimeSettings, saveRuntimeSettings } from '../src/core/settings.js';
 import type { ChannelAdapter, OutboundMessage } from '../src/channels/types.js';
 
 describe('Always-Online 5 Primitives', () => {
@@ -352,5 +353,26 @@ describe('Always-Online 5 Primitives', () => {
       ).mode,
       'skip'
     );
+  });
+
+  it('11. Runtime settings persist in SQLite, normalize whitelist, and clamp watermarks', () => {
+    db = new AgentDatabase(':memory:');
+    const saved = saveRuntimeSettings(db, {
+      autoReplyEnabled: true,
+      autoReplyWhitelist: 'lx-cs@foxmail.com\n*@company.com',
+      contextHighWatermarkTokens: 64000,
+      contextLowWatermarkTokens: 20000,
+      quietHoursEnabled: true,
+      quietHoursStart: '22:30',
+      quietHoursEnd: '07:30',
+      maxEventRetries: 4,
+    });
+    assert.equal(saved.autoReplyWhitelist, 'lx-cs@foxmail.com, *@company.com');
+    assert.equal(saved.contextHighWatermarkTokens, 64000);
+    assert.equal(saved.contextLowWatermarkTokens, 20000);
+    assert.equal(saved.maxEventRetries, 4);
+
+    const loaded = loadRuntimeSettings(db);
+    assert.deepEqual(loaded, saved);
   });
 });

@@ -30,6 +30,7 @@ import {
   isWhitelistedSender,
   parseWhitelist,
 } from '../tools/agent-mail-reply.js';
+import { loadRuntimeSettings } from './settings.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('harness');
@@ -181,16 +182,12 @@ export function computeCompactionPlan<T extends { content: string; createdAt: st
  * writes results to Outbox / Memory / Timers, then goes back to sleep.
  */
 export class AgentHarness {
+  private getWatermarks(): { high: number; low: number } {
+    const s = loadRuntimeSettings(this.db);
+    return { high: s.contextHighWatermarkTokens, low: s.contextLowWatermarkTokens };
+  }
+
   private readonly compactingSessions = new Set<string>();
-  // Tuned for 256K-context models: trigger async compaction at 48K active tokens, compact down to 16K
-  private readonly highWatermarkTokens = Math.max(
-    4000,
-    Number(process.env.CONTEXT_HIGH_WATERMARK_TOKENS || 48000)
-  );
-  private readonly lowWatermarkTokens = Math.min(
-    Math.floor(this.highWatermarkTokens * 0.6),
-    Math.max(1000, Number(process.env.CONTEXT_LOW_WATERMARK_TOKENS || 16000))
-  );
 
   constructor(
     private readonly db: AgentDatabase,
@@ -338,12 +335,13 @@ export class AgentHarness {
         return;
       }
 
-      // Level-3 degradation: non-urgent event -> exponential-backoff retry (up to 3x) -> Dead-Letter Queue (DLQ)
-      const outcome = this.db.scheduleEventRetryOrDlq(event.id, msg, 3);
+      // Level-3 degradation: non-urgent event -> exponential-backoff retry -> Dead-Letter Queue (DLQ)
+      const maxRetries = loadRuntimeSettings(this.db).maxEventRetries;
+      const outcome = this.db.scheduleEventRetryOrDlq(event.id, msg, maxRetries);
       this.db.finishRun(runId, 'failed', {
         summary:
           outcome.action === 'retry'
-            ? `Retry ${outcome.retryCount}/3 scheduled at ${outcome.nextRetryAt}: ${msg}`
+            ? `Retry ${outcome.retryCount}/${maxRetries} scheduled at ${outcome.nextRetryAt}: ${msg}`
             : `Moved to DLQ after ${outcome.retryCount} failures: ${msg}`,
       });
 
@@ -782,11 +780,13 @@ export class AgentHarness {
     const estCtxTokens = opts?.contextChars ? Math.ceil(opts.contextChars / 2.2) : 0;
     const elapsedMs = opts?.startedAtMs ? Math.max(0, Date.now() - opts.startedAtMs) : 0;
 
+    const { high, low } = this.getWatermarks();
+
     return [
       `## 实时计量器（Meter）`,
       `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（游标后未压缩 ${opts.turnCount} 条消息）` : ''}`,
       `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
-      `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${this.lowWatermarkTokens} / ${this.highWatermarkTokens} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
+      `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${low} / ${high} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
       `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
       fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
     ]
@@ -1129,7 +1129,8 @@ export class AgentHarness {
           // so model-driven compaction and system fallback share the exact same boundary.
           const turns = this.db.getSessionRecentTurns(sid, 300);
           const { summarizedUntilAt: prevCursor } = this.db.getSessionContextState(sid);
-          const plan = computeCompactionPlan(turns, 1, this.lowWatermarkTokens, 4);
+          const { low } = this.getWatermarks();
+          const plan = computeCompactionPlan(turns, 1, low, 4);
           const nextCursor = plan.newCursorAt ?? prevCursor;
           this.db.updateSessionSummaryWithCursor(sid, next, nextCursor);
           return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，已保留最新 ${plan.retainedTurns.length} 条原文并同步游标）`;
@@ -1513,12 +1514,8 @@ export class AgentHarness {
     if (this.compactingSessions.has(sessionId)) return;
 
     const turns = this.db.getSessionRecentTurns(sessionId, 300);
-    const plan = computeCompactionPlan(
-      turns,
-      this.highWatermarkTokens,
-      this.lowWatermarkTokens,
-      4
-    );
+    const { high, low } = this.getWatermarks();
+    const plan = computeCompactionPlan(turns, high, low, 4);
     if (!plan.shouldCompact || !plan.newCursorAt) return;
 
     this.compactingSessions.add(sessionId);
