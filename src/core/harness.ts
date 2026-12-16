@@ -1264,35 +1264,63 @@ export class AgentHarness {
       messages.reduce((n, m) => n + m.content.length, 0);
 
     try {
-      const result = streamText({
-        model: this.router.getModel('smart'),
-        system: [
-          ...baseSystemParts,
-          this.buildMeterContext({
-            contextChars,
-            turnCount: recentTurns.length,
-            sessionId: effectiveSessionId,
-            startedAtMs,
-          }),
-        ].join('\n\n'),
-        messages,
-        tools,
-        maxSteps: 6,
-      });
+      const systemPrompt = [
+        ...baseSystemParts,
+        this.buildMeterContext({
+          contextChars,
+          turnCount: recentTurns.length,
+          sessionId: effectiveSessionId,
+          startedAtMs,
+        }),
+      ].join('\n\n');
 
-      let fullText = '';
-      for await (const part of result.fullStream) {
-        if (part.type === 'text-delta') {
-          fullText += part.textDelta;
-          emit('delta', { text: part.textDelta });
-        } else if (part.type === 'tool-call') {
-          emit('tool', { name: part.toolName, status: 'calling' });
-        } else if (part.type === 'tool-result') {
-          emit('tool', { name: part.toolName, status: 'done' });
+      const consumeStream = async (modelName: string) => {
+        const result = streamText({
+          model: this.router.getModelByName(modelName),
+          system: systemPrompt,
+          messages,
+          tools,
+          maxSteps: 6,
+        });
+
+        let textOut = '';
+        for await (const part of result.fullStream) {
+          if (part.type === 'text-delta') {
+            textOut += part.textDelta;
+            emit('delta', { text: part.textDelta });
+          } else if (part.type === 'reasoning') {
+            emit('reasoning', { text: part.textDelta });
+          } else if (part.type === 'tool-call') {
+            emit('tool', { name: part.toolName, status: 'calling' });
+          } else if (part.type === 'tool-result') {
+            emit('tool', { name: part.toolName, status: 'done' });
+          } else if (part.type === 'error') {
+            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+          }
         }
-      }
+        const usage = await result.usage;
+        return { fullText: textOut, usage };
+      };
 
-      const usage = await result.usage;
+      const primaryModel = this.router.getModelName('smart');
+      let fullText = '';
+      let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+      try {
+        const r = await consumeStream(primaryModel);
+        fullText = r.fullText;
+        usage = r.usage;
+      } catch (primaryErr) {
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? this.router.getFallbackModelName(primaryModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(`Stream model "${primaryModel}" failed transiently, retrying with "${fallbackModel}"`, {
+          error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+        });
+        const r = await consumeStream(fallbackModel);
+        fullText = r.fullText;
+        usage = r.usage;
+      }
 
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {

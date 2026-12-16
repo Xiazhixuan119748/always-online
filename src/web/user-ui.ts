@@ -550,6 +550,35 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       padding: 10px 12px; font-size: 12px; font-family: ui-monospace, monospace;
       word-break: break-all; color: var(--muted);
     }
+    .stream-cursor {
+      display: inline-block;
+      width: 7px;
+      height: 15px;
+      margin-left: 3px;
+      vertical-align: text-bottom;
+      background: #2563eb;
+      border-radius: 2px;
+      animation: blink-cursor 0.85s steps(2, start) infinite;
+    }
+    @keyframes blink-cursor {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+    .stream-reasoning {
+      margin-bottom: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(148, 163, 184, 0.12);
+      border-left: 3px solid #94a3b8;
+      font-size: 12.5px;
+      color: #64748b;
+      white-space: pre-wrap;
+    }
+    .stream-reasoning summary {
+      cursor: pointer;
+      font-weight: 500;
+      user-select: none;
+    }
   </style>
 </head>
 <body>
@@ -899,18 +928,50 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       // Append live streaming agent bubble
       const agentNode = document.createElement('div');
       agentNode.className = 'msg-row agent';
-      agentNode.innerHTML = \`<div class="bubble"><div class="stream-tools"></div><div class="stream-text"><span class="thinking"><span class="pulse"></span> 思考中…</span></div></div>\`;
+      agentNode.innerHTML = \`<div class="bubble"><div class="stream-tools"></div><details class="stream-reasoning" style="display:none" open><summary>💭 思考过程</summary><div class="reasoning-body" style="margin-top:4px"></div></details><div class="stream-text"><span class="thinking"><span class="pulse"></span> 思考中…</span></div></div>\`;
       container.appendChild(agentNode);
       area.scrollTop = area.scrollHeight;
 
       const toolsBox = agentNode.querySelector('.stream-tools');
+      const reasoningBox = agentNode.querySelector('.stream-reasoning');
+      const reasoningBody = agentNode.querySelector('.reasoning-body');
       const textBox = agentNode.querySelector('.stream-text');
       const sendBtn = document.getElementById('sendBtn');
       sendBtn.disabled = true;
       isStreaming = true;
 
       let accText = '';
-      let activeTools = [];
+      let renderedLen = 0;
+      let reasoningText = '';
+      let streamFinished = false;
+      let rafId = null;
+      const toolStates = new Map();
+
+      const renderToolPills = () => {
+        const pills = Array.from(toolStates.values());
+        toolsBox.innerHTML = pills.map(t => \`<span class="tool-pill">\${esc(t)}</span>\`).join('');
+      };
+
+      const renderStreamFrame = () => {
+        if (renderedLen < accText.length) {
+          const backlog = accText.length - renderedLen;
+          // Adaptive typewriter step: smooth on normal chunks, catches up smoothly on large bursts
+          const step = backlog > 80 ? Math.ceil(backlog / 8) : backlog > 24 ? 4 : 2;
+          renderedLen = Math.min(accText.length, renderedLen + step);
+          const visible = accText.slice(0, renderedLen);
+          textBox.innerHTML = renderMarkdown(visible) + (streamFinished && renderedLen >= accText.length ? '' : '<span class="stream-cursor"></span>');
+          area.scrollTop = area.scrollHeight;
+        }
+        if (!streamFinished || renderedLen < accText.length) {
+          rafId = requestAnimationFrame(renderStreamFrame);
+        } else {
+          rafId = null;
+        }
+      };
+
+      const ensureRaf = () => {
+        if (rafId === null) rafId = requestAnimationFrame(renderStreamFrame);
+      };
 
       try {
         const res = await fetch('/api/v1/chat/stream', {
@@ -942,17 +1003,24 @@ export const USER_UI_HTML = `<!DOCTYPE html>
 
             if (evName === 'delta' && payload.text) {
               accText += payload.text;
-              textBox.innerHTML = renderMarkdown(accText);
+              ensureRaf();
+            } else if (evName === 'reasoning' && payload.text) {
+              reasoningText += payload.text;
+              reasoningBox.style.display = 'block';
+              reasoningBody.textContent = reasoningText;
               area.scrollTop = area.scrollHeight;
             } else if (evName === 'tool') {
               if (payload.status === 'calling') {
-                activeTools.push('🔧 调用 ' + payload.name + '…');
+                toolStates.set(payload.name, '🔧 调用 ' + payload.name + '…');
+              } else if (payload.status === 'done') {
+                toolStates.set(payload.name, '✅ ' + payload.name);
               } else if (payload.status === 'deferred') {
-                activeTools.push('🔐 已挂起等待审批');
+                toolStates.set('approval', '🔐 已挂起等待审批');
               }
-              toolsBox.innerHTML = activeTools.map(t => \`<span class="tool-pill">\${esc(t)}</span>\`).join('');
+              renderToolPills();
               area.scrollTop = area.scrollHeight;
             } else if (evName === 'error') {
+              streamFinished = true;
               textBox.innerHTML = '❌ ' + esc(payload.error || '出错了');
             }
           }
@@ -960,6 +1028,17 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       } catch (err) {
         textBox.innerHTML = '❌ 流式连接中断：' + esc(err.message || err);
       } finally {
+        streamFinished = true;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (accText) {
+          textBox.innerHTML = renderMarkdown(accText);
+        }
+        if (reasoningBox && reasoningText) {
+          reasoningBox.open = false;
+        }
         isStreaming = false;
         sendBtn.disabled = false;
         lastRenderKey = '';
