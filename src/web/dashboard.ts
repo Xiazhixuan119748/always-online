@@ -122,6 +122,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     .badge.P2 { background: rgba(100,116,139,0.2); color: var(--p2); }
     .badge.sent, .badge.done, .badge.approved { background: rgba(52,211,153,0.18); color: var(--ok); }
     .badge.pending { background: rgba(96,165,250,0.18); color: var(--accent); }
+    .badge.failed, .badge.dead_letter { background: rgba(248,113,113,0.22); color: var(--p0); }
     .meta { font-size: 11px; color: var(--muted); }
     .body-text { margin-top: 4px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; font-size: 12.5px; }
     input, textarea, select {
@@ -241,6 +242,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         ['今日 Tokens', (data.usageToday.inputTokens + data.usageToday.outputTokens).toLocaleString()],
         ['Inbox 事件数', data.inbox.length],
         ['待审批操作', data.approvals.filter(a => a.status === 'pending').length],
+        ['死信队列 DLQ', (data.deadLetterCount ?? 0) > 0 ? '🚨 ' + data.deadLetterCount : '0'],
         ['Eval 满意度', data.feedbackStats ? data.feedbackStats.satisfactionRate + '% (👍' + data.feedbackStats.up + '/👎' + data.feedbackStats.down + ')' : '100%'],
         ['当前主模型', data.smartModel || (data.llmConfigured ? '✅ 已配置' : '⚠️ 回显模式')],
       ].map(([k, v]) => \`<div class="stat-card"><div class="stat-label">\${k}</div><div class="stat-val" style="font-size:18px">\${v}</div></div>\`).join('');

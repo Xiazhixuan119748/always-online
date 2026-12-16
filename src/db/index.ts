@@ -20,7 +20,7 @@ export type EventSourceType =
   | 'custom';
 
 export type EventPriority = 'P0' | 'P1' | 'P2';
-export type EventStatus = 'pending' | 'processing' | 'triaged' | 'done' | 'failed';
+export type EventStatus = 'pending' | 'processing' | 'triaged' | 'done' | 'failed' | 'dead_letter';
 
 export interface InboxEvent {
   id: string;
@@ -38,6 +38,8 @@ export interface InboxEvent {
   score: number | null;
   triage_reason: string | null;
   status: EventStatus;
+  retry_count?: number;
+  next_retry_at?: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -145,6 +147,8 @@ export class AgentDatabase {
         score INTEGER,
         triage_reason TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
         error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -189,6 +193,8 @@ export class AgentDatabase {
         body TEXT NOT NULL,
         card_meta TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
         error TEXT,
         created_at TEXT NOT NULL,
         sent_at TEXT
@@ -283,6 +289,16 @@ export class AgentDatabase {
     } catch {
       // column already exists
     }
+    try {
+      this.db.exec(`ALTER TABLE event_inbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE event_inbox ADD COLUMN next_retry_at TEXT;`);
+    } catch {
+      // column already exists
+    }
   }
 
   /**
@@ -319,14 +335,15 @@ export class AgentDatabase {
 
   /**
    * Claim the next pending event with interactive priority first (feishu_message / approval_callback),
-   * then timer_fired, then passive ingestion events.
+   * then timer_fired, then passive ingestion events. Respects exponential backoff `next_retry_at`.
    */
-  claimNextPendingEvent(): InboxEvent | null {
+  claimNextPendingEvent(nowIso = new Date().toISOString()): InboxEvent | null {
     const row = this.db
       .prepare(
         `
       SELECT * FROM event_inbox
       WHERE status = 'pending'
+        AND (next_retry_at IS NULL OR next_retry_at <= ?)
       ORDER BY
         CASE source_type
           WHEN 'feishu_message' THEN 1
@@ -341,7 +358,7 @@ export class AgentDatabase {
       LIMIT 1
     `
       )
-      .get() as InboxEvent | undefined;
+      .get(nowIso) as InboxEvent | undefined;
 
     if (!row) return null;
     const now = new Date().toISOString();
@@ -373,6 +390,61 @@ export class AgentDatabase {
     this.db
       .prepare(`UPDATE event_inbox SET status = ?, error = ?, updated_at = ? WHERE id = ?`)
       .run(status, error ?? null, now, id);
+  }
+
+  /**
+   * Level-3 reliability: schedule exponential-backoff retry (up to maxRetries),
+   * or move permanently failing events into Dead-Letter Queue (`dead_letter`).
+   */
+  scheduleEventRetryOrDlq(
+    id: string,
+    error: string,
+    maxRetries = 3,
+    baseBackoffMs = 30_000
+  ): { action: 'retry' | 'dlq'; retryCount: number; nextRetryAt: string | null } {
+    const row = this.db
+      .prepare(`SELECT retry_count FROM event_inbox WHERE id = ?`)
+      .get(id) as { retry_count?: number } | undefined;
+    const nextRetryCount = (row?.retry_count ?? 0) + 1;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (nextRetryCount <= maxRetries) {
+      const delayMs = baseBackoffMs * Math.pow(2, nextRetryCount - 1);
+      const nextRetryAt = new Date(nowMs + delayMs).toISOString();
+      this.db
+        .prepare(
+          `UPDATE event_inbox
+           SET status = 'pending', retry_count = ?, next_retry_at = ?, error = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(nextRetryCount, nextRetryAt, error, nowIso, id);
+      return { action: 'retry', retryCount: nextRetryCount, nextRetryAt };
+    }
+
+    this.db
+      .prepare(
+        `UPDATE event_inbox
+         SET status = 'dead_letter', retry_count = ?, next_retry_at = NULL, error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextRetryCount, error, nowIso, id);
+    return { action: 'dlq', retryCount: nextRetryCount, nextRetryAt: null };
+  }
+
+  listDeadLetterEvents(limit = 30): InboxEvent[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM event_inbox WHERE status = 'dead_letter' ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(limit) as unknown as InboxEvent[];
+  }
+
+  getDeadLetterCount(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) as cnt FROM event_inbox WHERE status = 'dead_letter'`)
+      .get() as { cnt: number };
+    return row.cnt;
   }
 
   /** Recover events stuck in 'processing' after an unclean crash */

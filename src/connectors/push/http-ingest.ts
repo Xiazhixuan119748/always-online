@@ -710,6 +710,8 @@ export class HttpIngestServer {
           smartModel: this.router?.getModelName('smart') ?? this.config.smartModel ?? '',
           usageToday: this.db.getUsageSummaryToday(),
           feedbackStats: this.db.getFeedbackStats(),
+          deadLetterCount: this.db.getDeadLetterCount(),
+          deadLetterEvents: this.db.listDeadLetterEvents(20),
           inbox: this.db.listAllInboxEvents(40),
           outbox: this.db.listRecentOutbox(40),
           approvals: this.db.listApprovals(20),

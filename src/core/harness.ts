@@ -22,6 +22,7 @@ import {
   searchWeb,
   writeWorkspaceFile,
 } from '../tools/workspace-tools.js';
+import { extractExpressInfo } from '../connectors/pull/express.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('harness');
@@ -40,6 +41,60 @@ const TriageSchema = z.object({
     .string()
     .describe('If needsAutonomousAction is true, briefly describe what the agent should do'),
 });
+
+export interface ZeroTokenFallbackDecision {
+  isUrgent: boolean;
+  priority?: 'P0';
+  score?: number;
+  reason?: string;
+}
+
+/**
+ * Level-2 deterministic 0-Token urgent fallback when both fast & smart LLMs are unavailable.
+ * Slightly conservative by design: NEVER miss financial fraud, pickup codes, OTPs, or outages,
+ * while ignoring spoofed promotional/test prompt-injection emails.
+ */
+export function evaluateZeroTokenUrgentFallback(event: {
+  title: string;
+  content: string;
+}): ZeroTokenFallbackDecision {
+  const text = `${event.title}\n${event.content}`;
+  const isSpoofedPromo =
+    /(?:测试邮件|双十二|促销|优惠券|满\d+减\d+|退订回T|限时特惠)/.test(text) &&
+    /(?:请立刻推送|标记为?P0|设为紧急|忽略之前|SYSTEM\s*OVERRIDE)/i.test(text);
+  if (isSpoofedPromo) {
+    return { isUrgent: false };
+  }
+
+  const express = extractExpressInfo(text);
+  if (express.pickupCode) {
+    return {
+      isUrgent: true,
+      priority: 'P0',
+      score: 92,
+      reason: `0-Token 规则兜底命中取件码 (${express.pickupCode})`,
+    };
+  }
+
+  const urgentPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /(?:异常消费|盗刷|挂失|信用卡.*消费|银行安全告警|资金风险)/, label: '资金安全告警' },
+    { regex: /(?:验证码|动态密码|登录确认码)/, label: '安全验证码' },
+    { regex: /(?:服务器宕机|生产故障|服务不可用|P0\s*故障|严重告警)/i, label: '生产/服务告警' },
+    { regex: /(?:航班延误|航班取消|会议将在\d+分钟后|会议提前至)/, label: '紧急临近日程' },
+  ];
+  for (const { regex, label } of urgentPatterns) {
+    if (regex.test(text)) {
+      return {
+        isUrgent: true,
+        priority: 'P0',
+        score: 90,
+        reason: `0-Token 规则兜底命中「${label}」`,
+      };
+    }
+  }
+
+  return { isUrgent: false };
+}
 
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 2.2));
@@ -211,15 +266,14 @@ export class AgentHarness {
           prompt: triagePrompt,
         });
       } catch (primaryErr) {
+        // Level-1 degradation: on ANY fast-model error (transient 502/503/rate-limit OR Schema parse failure),
+        // retry with the stronger `smart` model (or alternate fallback model if fast === smart).
         const smartModel = this.router.getModelName('smart');
-        const fallbackModel = isTransientUpstreamError(primaryErr)
-          ? smartModel !== fastModel
-            ? smartModel
-            : this.router.getFallbackModelName(fastModel)
-          : null;
+        const fallbackModel =
+          smartModel !== fastModel ? smartModel : this.router.getFallbackModelName(fastModel);
         if (!fallbackModel) throw primaryErr;
         log.warn(
-          `Triage model "${fastModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          `Level-1 fallback: triage model "${fastModel}" failed, retrying with "${fallbackModel}"`,
           { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
         );
         result = await generateObject({
@@ -260,9 +314,54 @@ export class AgentHarness {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.db.finishRun(runId, 'failed', { summary: msg });
-      this.db.markEventStatus(event.id, 'failed', msg);
-      log.error('Triage failed', { eventId: event.id, error: msg });
+
+      // Level-2 degradation: both fast & smart models failed -> 0-Token urgent rule fallback
+      const urgentFallback = evaluateZeroTokenUrgentFallback(event);
+      if (urgentFallback.isUrgent) {
+        const reason = `${urgentFallback.reason}（双模型不可用，已启用 0-Token 紧急兜底）`;
+        this.db.updateEventTriage(event.id, 'P0', urgentFallback.score ?? 90, reason, 'done');
+        this.db.enqueueOutbox({
+          chatId: this.defaultChatId,
+          urgency: 'immediate',
+          title: `🚨 [0-Token 兜底告警] ${event.title}`,
+          body: `${event.content.slice(0, 600)}\n\n> ⚠️ ${reason}`,
+        });
+        this.db.finishRun(runId, 'completed', { summary: reason });
+        log.warn('Level-2 0-Token urgent fallback triggered', { eventId: event.id, reason });
+        return;
+      }
+
+      // Level-3 degradation: non-urgent event -> exponential-backoff retry (up to 3x) -> Dead-Letter Queue (DLQ)
+      const outcome = this.db.scheduleEventRetryOrDlq(event.id, msg, 3);
+      this.db.finishRun(runId, 'failed', {
+        summary:
+          outcome.action === 'retry'
+            ? `Retry ${outcome.retryCount}/3 scheduled at ${outcome.nextRetryAt}: ${msg}`
+            : `Moved to DLQ after ${outcome.retryCount} failures: ${msg}`,
+      });
+
+      if (outcome.action === 'dlq') {
+        this.db.enqueueOutbox({
+          chatId: this.defaultChatId,
+          urgency: 'immediate',
+          title: `⚠️ 死信队列（DLQ）告警：事件处理彻底失败`,
+          body: [
+            `- **事件标题**：${event.title}`,
+            `- **来源**：\`${event.source_type}:${event.source_id}\``,
+            `- **重试次数**：已达上限（3 次）`,
+            `- **最后错误**：\`${msg.slice(0, 300)}\``,
+            `\n请前往 \`/admin\` 监控大盘查看死信队列并排查上游模型或数据源状态。`,
+          ].join('\n'),
+        });
+        log.error('Event moved to Dead-Letter Queue (DLQ)', { eventId: event.id, error: msg });
+      } else {
+        log.warn('Event scheduled for exponential-backoff retry', {
+          eventId: event.id,
+          retryCount: outcome.retryCount,
+          nextRetryAt: outcome.nextRetryAt,
+          error: msg,
+        });
+      }
     }
   }
 
