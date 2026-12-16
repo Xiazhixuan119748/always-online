@@ -23,6 +23,13 @@ import {
   writeWorkspaceFile,
 } from '../tools/workspace-tools.js';
 import { extractExpressInfo } from '../connectors/pull/express.js';
+import {
+  evaluateAgentMailAutoReplyPolicy,
+  extractEmailAddress,
+  isBlockedAutomatedSender,
+  isWhitelistedSender,
+  parseWhitelist,
+} from '../tools/agent-mail-reply.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('harness');
@@ -379,14 +386,23 @@ export class AgentHarness {
       forceImmediate?: boolean;
     }
   ): Promise<void> {
+    const mailPolicy = evaluateAgentMailAutoReplyPolicy(event);
+    const mailReplyHint =
+      mailPolicy.mode === 'auto'
+        ? `【QQ Agent Mail 自动回复策略】发件人 ${mailPolicy.senderEmail} 在信任白名单内（messageId=${mailPolicy.messageId}）。若该邮件需要回复，请直接调用 reply_agent_mail 自动发出（无需审批）并向用户简报已回复内容。`
+        : mailPolicy.mode === 'approval'
+          ? `【QQ Agent Mail 自动回复策略】发件人 ${mailPolicy.senderEmail} 不在白名单内（messageId=${mailPolicy.messageId}）。若该邮件需要回复，请调用 reply_agent_mail 起草得体回复，系统会自动推送飞书/微信审批卡片待用户同意后发出。`
+          : '';
+
     const prompt = [
       `【新事件】${event.source_type} (${event.source_id}) | 优先级: ${triage.priority} | 发送者: ${event.sender ?? '未知'}`,
       `标题: ${event.title}`,
       event.url ? `链接: ${event.url}` : '',
       `初筛线索: ${triage.actionHint || triage.shortSummary}`,
+      mailReplyHint,
       `内容:\n${event.content.slice(0, 3500)}`,
       '',
-      '请结合运行环境原语与用户画像自主决定如何处理（记录记忆、设提醒、调用工具、或调用 notify_user 主动通知；若无需打扰用户则静默完成即可）。',
+      '请结合运行环境原语与用户画像自主决定如何处理（记录记忆、设提醒、回复邮件、调用工具、或调用 notify_user 主动通知；若无需打扰用户则静默完成即可）。',
     ]
       .filter(Boolean)
       .join('\n');
@@ -812,6 +828,55 @@ export class AgentHarness {
           });
           ctx.onNotified();
           return `已写入 Outbox（urgency=${urgency}），即将推送给用户`;
+        },
+      }),
+      reply_agent_mail: tool({
+        description:
+          '回复 QQ Agent Mail 来信：自动拦截 no-reply/自身邮箱防回环；信任白名单发件人（AGENT_MAIL_AUTO_REPLY_WHITELIST）免审批自动秒回并通知用户，陌生发件人自动挂起审批并广播到飞书/微信待用户确认后发出。',
+        parameters: z.object({
+          to: z.string().describe('收件人邮箱地址，如 lx-cs@foxmail.com'),
+          subject: z.string().describe('回复邮件主题，如 Re: 项目同步'),
+          body: z.string().describe('回复邮件正文（简洁得体的中文或英文）'),
+          reason: z.string().describe('为什么要回复这封邮件的简短说明'),
+        }),
+        execute: async ({ to, subject, body, reason }) => {
+          const email = extractEmailAddress(to);
+          if (!email) {
+            return `拒绝发送：无效的收件人邮箱 "${to}"`;
+          }
+          if (isBlockedAutomatedSender(email)) {
+            return `防回环拦截：禁止向系统/自动通知/Agent 自身邮箱 (${email}) 自动回信`;
+          }
+          const finalSubject = /^re:/i.test(subject.trim()) ? subject.trim() : `Re: ${subject.trim()}`;
+          const cliArgs = ['message', '+send', '--to', email, '--subject', finalSubject, '--body', body];
+          const whitelist = parseWhitelist();
+
+          if (isWhitelistedSender(email, whitelist)) {
+            const res = await executeAllowedCli('agently-cli', cliArgs);
+            this.db.enqueueOutbox({
+              channel: ctx.channel,
+              chatId: ctx.chatId,
+              sessionId: ctx.sessionId,
+              urgency: 'immediate',
+              title: `✉️ 已自动回复白名单邮件：${finalSubject}`,
+              body: `**收件人**：\`${email}\`\n**原因**：${reason}\n\n**回复内容**：\n${body.slice(0, 1200)}`,
+            });
+            ctx.onNotified();
+            return res.exitCode === 0
+              ? `已免审批自动回复白名单发件人 ${email}（exitCode=0）`
+              : `自动回复 ${email} 失败 (exitCode=${res.exitCode}): ${res.stderr || res.stdout}`;
+          }
+
+          const { approvalId, notifiedChannels } = this.permissions.requireDeferredApproval({
+            runId: ctx.runId,
+            chatId: ctx.chatId,
+            toolName: 'run_cli',
+            toolArgs: { tool: 'agently-cli', args: cliArgs },
+            reason: `回复非白名单邮件给 ${email}（${reason}）`,
+            contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
+          });
+          ctx.onDeferred(approvalId);
+          return `DEFERRED_FOR_APPROVAL:${approvalId}（已推送审批到 ${notifiedChannels.join('/')}，待用户回复 approve 后发送）`;
         },
       }),
       run_cli: tool({
