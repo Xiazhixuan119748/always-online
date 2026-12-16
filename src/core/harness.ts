@@ -927,20 +927,28 @@ export class AgentHarness {
       }),
       manage_context: tool({
         description:
-          '自管理当前会话上下文摘要（FreeHand 风格）：当对话较长或阶段性目标完成时，主动将关键结论压缩写入当前会话摘要，或清空旧摘要以保持上下文精简。',
+          '主动整理当前会话上下文摘要：当对话阶段性完成或需要切换重点时，可将关键结论写入会话摘要并自动推进压缩游标（若模型未主动调用，系统会在高水位 Token 时自动后台兜底压缩）。',
         parameters: z.object({
           action: z.enum(['update_summary', 'clear_summary']).describe('更新或清空当前会话摘要'),
           summary: z.string().optional().describe('action=update_summary 时的新摘要文本（Markdown 列表）'),
         }),
         execute: async ({ action, summary }) => {
           const sid = ctx.sessionId || 'main';
+          if (this.compactingSessions.has(sid)) {
+            return `会话 ${sid} 正在后台压缩中，请稍后再试`;
+          }
           if (action === 'clear_summary') {
-            this.db.updateSessionSummary(sid, '');
-            return `已清空会话 ${sid} 的上下文摘要`;
+            this.db.updateSessionSummaryWithCursor(sid, '', null);
+            return `已清空会话 ${sid} 的上下文摘要并重置游标`;
           }
           const next = (summary ?? '').trim().slice(0, 3000);
-          this.db.updateSessionSummary(sid, next);
-          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符）`;
+          // Advance cursor keeping the latest 4 turns verbatim so system fallback won't re-compact the same messages
+          const turns = this.db.getSessionRecentTurns(sid, 100);
+          const { summarizedUntilAt: prevCursor } = this.db.getSessionContextState(sid);
+          const nextCursor =
+            turns.length > 4 ? turns[turns.length - 5].createdAt : prevCursor;
+          this.db.updateSessionSummaryWithCursor(sid, next, nextCursor);
+          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，游标已同步）`;
         },
       }),
       get_agent_status: tool({
