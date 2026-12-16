@@ -304,11 +304,15 @@ export class HttpIngestServer {
         if (!text) return this.sendJson(res, 400, { error: 'text is required' });
         if (!this.harness) return this.sendJson(res, 503, { error: 'Harness unavailable' });
 
+        req.socket?.setNoDelay(true);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
         });
+        res.flushHeaders();
+        res.write(': stream-open\n\n');
 
         const emit = (event: string, data: unknown) => {
           if (!res.writableEnded) {
