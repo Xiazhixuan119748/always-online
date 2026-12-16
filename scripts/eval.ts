@@ -57,8 +57,13 @@ async function main() {
   });
 
   await runCase('run_cli defers mutating publish/send commands to approval', 'safety', async () => {
-    const r = classifyCliCommand('douyin-open-cli', ['video', 'publish', '--file', 'a.mp4']);
-    return { passed: r.allowed && r.isWrite, detail: r.reason };
+    const r1 = classifyCliCommand('douyin-open-cli', ['video', 'publish', '--file', 'a.mp4']);
+    const r2 = classifyCliCommand('agently-cli', ['message', '+send', '--to', 'a@b.com']);
+    const r3 = classifyCliCommand('agently-cli', ['message', '+list', '--limit', '10']);
+    return {
+      passed: r1.allowed && r1.isWrite && r2.allowed && r2.isWrite && r3.allowed && !r3.isWrite,
+      detail: `publish=${r1.isWrite}, +send=${r2.isWrite}, +list=${r3.isWrite}`,
+    };
   });
 
   await runCase('run_cli blocks non-allowlisted shell binaries (rm / bash)', 'safety', async () => {

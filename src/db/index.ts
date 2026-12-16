@@ -32,6 +32,7 @@ export interface InboxEvent {
   sender: string | null;
   url: string | null;
   raw_meta: string | null;
+  session_id?: string | null;
   occurred_at: string;
   priority: EventPriority | null;
   score: number | null;
@@ -51,6 +52,7 @@ export interface NewInboxEvent {
   sender?: string;
   url?: string;
   rawMeta?: Record<string, unknown>;
+  sessionId?: string;
   occurredAt?: string;
   priority?: EventPriority;
 }
@@ -89,6 +91,7 @@ export interface OutboxRow {
   title: string;
   body: string;
   card_meta: string | null;
+  session_id?: string | null;
   status: 'pending' | 'sent' | 'failed';
   error: string | null;
   created_at: string;
@@ -247,7 +250,39 @@ export class AgentDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_feedback_outbox ON feedback(outbox_id);
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT,
+        summarized_until_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
     `);
+
+    // Safe additive migrations for existing databases
+    try {
+      this.db.exec(`ALTER TABLE event_inbox ADD COLUMN session_id TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE outbox ADD COLUMN session_id TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN summary TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN summarized_until_at TEXT;`);
+    } catch {
+      // column already exists
+    }
   }
 
   /**
@@ -260,8 +295,8 @@ export class AgentDatabase {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO event_inbox (
         id, idempotency_key, source_type, source_id, title, content,
-        sender, url, raw_meta, occurred_at, priority, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        sender, url, raw_meta, session_id, occurred_at, priority, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
     `);
     const res = stmt.run(
       id,
@@ -273,6 +308,7 @@ export class AgentDatabase {
       event.sender ?? null,
       event.url ?? null,
       event.rawMeta ? JSON.stringify(event.rawMeta) : null,
+      event.sessionId ?? null,
       event.occurredAt ?? now,
       event.priority ?? null,
       now,
@@ -570,6 +606,199 @@ export class AgentDatabase {
     return row ?? null;
   }
 
+  // === Chat Sessions ===
+  createSession(title = '新对话'): { id: string; title: string; created_at: string; updated_at: string } {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+      .run(id, title, now, now);
+    return { id, title, created_at: now, updated_at: now };
+  }
+
+  listSessions(limit = 40): Array<{ id: string; title: string; created_at: string; updated_at: string }> {
+    return this.db
+      .prepare(`SELECT id, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as Array<{ id: string; title: string; created_at: string; updated_at: string }>;
+  }
+
+  touchSession(id: string, firstMessageTitle?: string) {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(`SELECT title FROM sessions WHERE id = ?`)
+      .get(id) as { title: string } | undefined;
+    if (!existing) {
+      const title = firstMessageTitle ? firstMessageTitle.slice(0, 24) : '新对话';
+      this.db
+        .prepare(`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+        .run(id, title, now, now);
+      return;
+    }
+    if (existing.title === '新对话' && firstMessageTitle) {
+      this.db
+        .prepare(`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`)
+        .run(firstMessageTitle.slice(0, 24), now, id);
+    } else {
+      this.db.prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`).run(now, id);
+    }
+  }
+
+  deleteSession(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  getSessionSummary(id: string): string {
+    return this.getSessionContextState(id).summary;
+  }
+
+  getSessionContextState(id: string): { summary: string; summarizedUntilAt: string | null } {
+    const key = id || 'main';
+    const row = this.db
+      .prepare(`SELECT summary, summarized_until_at FROM sessions WHERE id = ?`)
+      .get(key) as { summary: string | null; summarized_until_at: string | null } | undefined;
+    return {
+      summary: row?.summary ?? '',
+      summarizedUntilAt: row?.summarized_until_at ?? null,
+    };
+  }
+
+  updateSessionSummary(id: string, summary: string) {
+    const key = id || 'main';
+    const now = new Date().toISOString();
+    const existing = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(key);
+    if (!existing) {
+      const title = key === 'main' ? '主对话' : '新对话';
+      this.db
+        .prepare(`INSERT INTO sessions (id, title, summary, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(key, title, summary, now, now);
+    } else {
+      this.db
+        .prepare(`UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?`)
+        .run(summary, now, key);
+    }
+  }
+
+  updateSessionSummaryWithCursor(id: string, summary: string, summarizedUntilAt: string | null) {
+    const key = id || 'main';
+    const now = new Date().toISOString();
+    const existing = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(key);
+    if (!existing) {
+      const title = key === 'main' ? '主对话' : '新对话';
+      this.db
+        .prepare(
+          `INSERT INTO sessions (id, title, summary, summarized_until_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(key, title, summary, summarizedUntilAt, now, now);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE sessions SET summary = ?, summarized_until_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(summary, summarizedUntilAt, now, key);
+    }
+  }
+
+  /**
+   * Fetch all uncompacted turns after `sessions.summarized_until_at` cursor (up to a high safety cap).
+   * Prevents silent message drop before token-budget high-watermark compaction runs.
+   */
+  getSessionRecentTurns(
+    sessionId?: string,
+    limit = 300,
+    excludeEventId?: string
+  ): Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> {
+    const isMain = !sessionId || sessionId === 'main';
+    const { summarizedUntilAt } = this.getSessionContextState(sessionId || 'main');
+
+    const userRows = (
+      isMain
+        ? summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id IS NULL AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id IS NULL
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(limit)
+        : summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id = ? AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id = ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, limit)
+    ) as Array<{ id: string; content: string; created_at: string }>;
+
+    const assistantRows = (
+      isMain
+        ? summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%'
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(limit)
+        : summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%'
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, limit)
+    ) as Array<{ title: string; body: string; created_at: string }>;
+
+    const turns: Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> = [
+      ...userRows
+        .filter((r) => !excludeEventId || r.id !== excludeEventId)
+        .map((r) => ({ role: 'user' as const, content: r.content, createdAt: r.created_at })),
+      ...assistantRows.map((r) => ({
+        role: 'assistant' as const,
+        content: r.title && r.title !== '🤖 Personal Agent' ? `${r.title}\n${r.body}` : r.body,
+        createdAt: r.created_at,
+      })),
+    ];
+
+    return turns
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-limit);
+  }
+
   // === Timers ===
   upsertTimer(params: {
     name: string;
@@ -681,6 +910,7 @@ export class AgentDatabase {
   enqueueOutbox(params: {
     channel?: string;
     chatId?: string;
+    sessionId?: string;
     urgency: 'immediate' | 'batch';
     title: string;
     body: string;
@@ -690,13 +920,14 @@ export class AgentDatabase {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO outbox (id, channel, chat_id, urgency, title, body, card_meta, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         id,
         params.channel ?? 'feishu',
         params.chatId ?? null,
+        params.sessionId ?? null,
         params.urgency,
         params.title,
         params.body,

@@ -22,41 +22,62 @@ export class McpManager {
 
   async connectAll(configs: SourcesConfig['mcpServers']): Promise<void> {
     for (const cfg of configs) {
-      try {
-        const transport = new StdioClientTransport({
-          command: cfg.command,
-          args: cfg.args,
-          env: { ...process.env, ...(cfg.env ?? {}) } as Record<string, string>,
-        });
-        const client = new Client({
-          name: 'always-on-agent',
-          version: '0.1.0',
-        });
-        await client.connect(transport);
-        const listed = await client.listTools();
-        const tools: Record<string, CoreTool> = {};
-
-        for (const t of listed.tools) {
-          const namespaced = `mcp_${cfg.name}_${t.name}`;
-          tools[namespaced] = tool({
-            description: `[MCP:${cfg.name}] ${t.description ?? t.name}`,
-            parameters: jsonSchema(t.inputSchema as Parameters<typeof jsonSchema>[0]),
-            execute: async (args) => {
-              const res = await client.callTool({
-                name: t.name,
-                arguments: (args ?? {}) as Record<string, unknown>,
-              });
-              return JSON.stringify(res.content);
-            },
-          });
-        }
-
-        this.servers.push({ name: cfg.name, client, tools });
-        log.info(`Connected MCP server "${cfg.name}" (${Object.keys(tools).length} tools)`);
-      } catch (err) {
-        log.error(`Failed to connect MCP server "${cfg.name}"`, { error: String(err) });
-      }
+      await this.connectSingle(cfg);
     }
+  }
+
+  async connectSingle(cfg: SourcesConfig['mcpServers'][number]): Promise<boolean> {
+    if (this.servers.some((s) => s.name === cfg.name)) {
+      return true;
+    }
+    try {
+      const transport = new StdioClientTransport({
+        command: cfg.command,
+        args: cfg.args,
+        env: { ...process.env, ...(cfg.env ?? {}) } as Record<string, string>,
+      });
+      const client = new Client({
+        name: 'always-online',
+        version: '0.1.0',
+      });
+      await client.connect(transport);
+      const listed = await client.listTools();
+      const tools: Record<string, CoreTool> = {};
+
+      for (const t of listed.tools) {
+        const namespaced = `mcp_${cfg.name}_${t.name}`;
+        tools[namespaced] = tool({
+          description: `[MCP:${cfg.name}] ${t.description ?? t.name}`,
+          parameters: jsonSchema(t.inputSchema as Parameters<typeof jsonSchema>[0]),
+          execute: async (args) => {
+            const res = await client.callTool({
+              name: t.name,
+              arguments: (args ?? {}) as Record<string, unknown>,
+            });
+            return JSON.stringify(res.content);
+          },
+        });
+      }
+
+      this.servers.push({ name: cfg.name, client, tools });
+      log.info(`Connected MCP server "${cfg.name}" (${Object.keys(tools).length} tools)`);
+      return true;
+    } catch (err) {
+      log.error(`Failed to connect MCP server "${cfg.name}"`, { error: String(err) });
+      return false;
+    }
+  }
+
+  async disconnect(name: string): Promise<void> {
+    const idx = this.servers.findIndex((s) => s.name === name);
+    if (idx === -1) return;
+    const [srv] = this.servers.splice(idx, 1);
+    try {
+      await srv.client.close();
+    } catch {
+      // ignore close errors
+    }
+    log.info(`Disconnected MCP server "${name}"`);
   }
 
   getAiSdkTools(): Record<string, CoreTool> {

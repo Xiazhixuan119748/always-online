@@ -7,6 +7,9 @@ import type { SkillRegistry } from '../../core/skills.js';
 import type { ModelRouter } from '../../core/llm.js';
 import type { AgentHarness } from '../../core/harness.js';
 import { extractExpressInfo } from '../pull/express.js';
+import { verifyImapConnection } from '../pull/imap.js';
+import type { PullConnectorScheduler } from '../pull/scheduler.js';
+import type { McpManager } from '../../mcp/client.js';
 import { getConnectionsView, saveConnectionsUpdate, type ConnectionsUpdate } from '../../config/writer.js';
 import {
   buildOAuthAuthorizeUrl,
@@ -32,6 +35,7 @@ import {
   pollDouyinQrLogin,
 } from '../../auth/douyin-cli.js';
 import { getXhsStatus, isXhsConnected, launchXhsQrLogin, logoutXhs } from '../../auth/xhs-login.js';
+import { getAgentMailStatus, startAgentMailLogin } from '../../auth/agent-mail.js';
 import { DASHBOARD_HTML } from '../../web/dashboard.js';
 import { USER_UI_HTML } from '../../web/user-ui.js';
 import { createLogger } from '../../utils/logger.js';
@@ -89,7 +93,9 @@ export class HttpIngestServer {
     private readonly onEventEnqueued: () => void,
     private readonly wechatChannel?: WechatClawBotChannel,
     private readonly router?: ModelRouter,
-    private readonly harness?: AgentHarness
+    private readonly harness?: AgentHarness,
+    private readonly pullScheduler?: PullConnectorScheduler,
+    private readonly mcp?: McpManager
   ) {}
 
   async start(): Promise<void> {
@@ -192,18 +198,42 @@ export class HttpIngestServer {
         return;
       }
 
+      // === Chat Sessions CRUD ===
+      if (req.method === 'GET' && pathname === '/api/v1/sessions') {
+        this.sendJson(res, 200, { sessions: this.db.listSessions(40) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/v1/sessions') {
+        const body = (await this.readJsonBody(req)) as { title?: string };
+        const title = String(body.title ?? '').trim() || '新对话';
+        const session = this.db.createSession(title);
+        this.sendJson(res, 201, { ok: true, session });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/v1/sessions/')) {
+        const id = decodeURIComponent(pathname.slice('/api/v1/sessions/'.length));
+        const ok = this.db.deleteSession(id);
+        this.sendJson(res, 200, { ok });
+        return;
+      }
+
       // === Clean Chat History for User UI ===
       if (req.method === 'GET' && pathname === '/api/v1/chat-history') {
-        const inbox = this.db.listAllInboxEvents(60);
-        const outbox = this.db.listRecentOutbox(60);
+        const sessionId = url.searchParams.get('sessionId') || 'main';
+        const isMain = sessionId === 'main';
+        const inbox = this.db.listAllInboxEvents(120);
+        const outbox = this.db.listRecentOutbox(120);
         const approvals = new Map(this.db.listApprovals(30).map((a) => [a.id, a.status]));
         const fbMap = this.db.listFeedbackMap();
 
         const userMsgs = inbox
-          .filter((e) =>
-            ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
-              e.source_type
-            )
+          .filter(
+            (e) =>
+              ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
+                e.source_type
+              ) && (isMain ? !e.session_id : e.session_id === sessionId)
           )
           .map((e) => ({
             id: `u:${e.id}`,
@@ -214,7 +244,11 @@ export class HttpIngestServer {
           }));
 
         const agentMsgs = outbox
-          .filter((o) => !o.title.includes('Watchdog'))
+          .filter(
+            (o) =>
+              !o.title.includes('Watchdog') &&
+              (isMain ? !o.session_id : o.session_id === sessionId)
+          )
           .map((o) => {
             const meta = o.card_meta ? (JSON.parse(o.card_meta) as Record<string, unknown>) : {};
             const approvalId = meta.approvalId ? String(meta.approvalId) : undefined;
@@ -231,9 +265,10 @@ export class HttpIngestServer {
             };
           });
 
-        const messages = [...userMsgs, ...agentMsgs].sort((a, b) =>
-          a.createdAt.localeCompare(b.createdAt)
-        );
+        const since = url.searchParams.get('since') || '';
+        const messages = [...userMsgs, ...agentMsgs]
+          .filter((m) => !since || m.createdAt >= since)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         const pendingCount = inbox.filter(
           (e) =>
             [
@@ -244,6 +279,7 @@ export class HttpIngestServer {
               'timer_fired',
               'approval_callback',
             ].includes(e.source_type) &&
+            (isMain ? !e.session_id : e.session_id === sessionId) &&
             (e.status === 'pending' || e.status === 'processing')
         ).length;
 
@@ -253,6 +289,7 @@ export class HttpIngestServer {
           usageToday: this.db.getUsageSummaryToday(),
           feedbackStats: this.db.getFeedbackStats(),
           pendingCount,
+          sessionId,
           messages,
         });
         return;
@@ -260,8 +297,9 @@ export class HttpIngestServer {
 
       // === SSE Streaming Chat Endpoint ===
       if (req.method === 'POST' && pathname === '/api/v1/chat/stream') {
-        const body = (await this.readJsonBody(req)) as { text?: string };
+        const body = (await this.readJsonBody(req)) as { text?: string; sessionId?: string };
         const text = String(body.text ?? '').trim();
+        const sessionId = body.sessionId && body.sessionId !== 'main' ? String(body.sessionId) : undefined;
         if (!text) return this.sendJson(res, 400, { error: 'text is required' });
         if (!this.harness) return this.sendJson(res, 503, { error: 'Harness unavailable' });
 
@@ -277,7 +315,7 @@ export class HttpIngestServer {
           }
         };
 
-        await this.harness.streamWebChat(text, emit);
+        await this.harness.streamWebChat(text, emit, sessionId);
         if (!res.writableEnded) res.end();
         return;
       }
@@ -419,6 +457,32 @@ export class HttpIngestServer {
         const st = getXhsStatus();
         if (st.connected) {
           this.db.upsertConnectorConfig('xiaohongshu', { verified: true });
+          void this.mcp?.connectSingle({
+            name: 'xiaohongshu',
+            command: 'npx',
+            args: ['-y', 'rednote-mcp'],
+          });
+        }
+        this.sendJson(res, 200, { ok: true, ...st });
+        return;
+      }
+
+      // === QQ Agent Mail (@agent.qq.com) One-Click OAuth ===
+      if (req.method === 'POST' && pathname === '/api/v1/agent-mail/login') {
+        const { authUrl } = await startAgentMailLogin(() => {
+          this.pullScheduler?.startOrRestartAgentMail();
+        });
+        this.sendJson(res, 200, { ok: true, authUrl });
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/v1/agent-mail/status') {
+        const st = await getAgentMailStatus();
+        if (st.connected) {
+          this.db.upsertConnectorConfig('agent-mail', {
+            email: st.email,
+            verified: true,
+          });
+          this.pullScheduler?.startOrRestartAgentMail();
         }
         this.sendJson(res, 200, { ok: true, ...st });
         return;
@@ -451,6 +515,8 @@ export class HttpIngestServer {
         const dyStatus = await getDouyinAuthStatus();
         if (dyStatus.loggedIn) connectedIds.add('douyin');
         if (isXhsConnected()) connectedIds.add('xiaohongshu');
+        const amStatus = await getAgentMailStatus();
+        if (amStatus.connected) connectedIds.add('agent-mail');
         if (
           connView.feishu.configured ||
           oauthMap.get('feishu')?.connected ||
@@ -484,9 +550,13 @@ export class HttpIngestServer {
             return this.sendJson(res, 400, { error: '请填写完整的邮箱地址和 IMAP 授权码' });
           }
           const host = id === 'qq-mail' ? 'imap.qq.com' : 'imap.163.com';
+          // Verify real IMAP credentials before marking connected
+          await verifyImapConnection({ host, port: 993, user: email, pass: authCode });
           saveConnectionsUpdate({
             imap: { enabled: true, host, port: 993, user: email, pass: authCode },
           });
+          // Hot-start periodic email polling immediately (every 5 minutes) with zero restart
+          this.pullScheduler?.startOrRestartImap(5);
         } else if (id === 'feishu') {
           const appId = String(body.appId || '').trim();
           const appSecret = String(body.appSecret || '').trim();
@@ -536,10 +606,14 @@ export class HttpIngestServer {
         this.db.deleteConnectorConfig(id);
         if (id === 'qq-mail' || id === '163-mail') {
           saveConnectionsUpdate({ imap: { enabled: false } });
+          this.pullScheduler?.stopImap();
+        } else if (id === 'agent-mail') {
+          this.pullScheduler?.stopAgentMail();
         } else if (id === 'douyin') {
           await logoutDouyin();
         } else if (id === 'xiaohongshu') {
           logoutXhs();
+          await this.mcp?.disconnect('xiaohongshu');
         } else if (id === 'rss') {
           saveConnectionsUpdate({ rss: { enabled: false } });
         } else if (id === 'github') {
@@ -650,9 +724,11 @@ export class HttpIngestServer {
 
       // === Web Chat ===
       if (req.method === 'POST' && pathname === '/api/v1/chat') {
-        const body = (await this.readJsonBody(req)) as { text?: string };
+        const body = (await this.readJsonBody(req)) as { text?: string; sessionId?: string };
         const text = String(body.text ?? '').trim();
+        const sessionId = body.sessionId && body.sessionId !== 'main' ? String(body.sessionId) : undefined;
         if (!text) return this.sendJson(res, 400, { error: 'text is required' });
+        if (sessionId) this.db.touchSession(sessionId, text);
 
         const resEnq = this.db.enqueueEvent({
           idempotencyKey: `web:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`,
@@ -662,6 +738,7 @@ export class HttpIngestServer {
           content: text,
           sender: 'web_user',
           rawMeta: { channel: 'feishu' },
+          sessionId,
         });
         this.onEventEnqueued();
         this.sendJson(res, 201, { ok: true, eventId: resEnq.id });

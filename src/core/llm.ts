@@ -44,9 +44,14 @@ export class ModelRouter {
     return this.smartModelOverride || this.env.LLM_SMART_MODEL;
   }
 
-  getModel(tier: ModelTier): LanguageModelV1 {
-    const modelName = this.getModelName(tier);
+  getFallbackModelName(failedModel: string): string | null {
+    if (this.env.LLM_PROVIDER !== 'openai' || !this.env.OPENAI_BASE_URL) return null;
+    const candidates = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol'];
+    const next = candidates.find((m) => m !== failedModel);
+    return next ?? null;
+  }
 
+  getModelByName(modelName: string): LanguageModelV1 {
     switch (this.env.LLM_PROVIDER) {
       case 'anthropic': {
         const provider = createAnthropic({ apiKey: this.env.ANTHROPIC_API_KEY });
@@ -85,4 +90,13 @@ export class ModelRouter {
       }
     }
   }
+
+  getModel(tier: ModelTier): LanguageModelV1 {
+    return this.getModelByName(this.getModelName(tier));
+  }
+}
+
+export function isTransientUpstreamError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /bad gateway|502|503|504|temporarily unavailable|rate limit|overloaded/i.test(msg);
 }

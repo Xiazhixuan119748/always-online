@@ -18,8 +18,10 @@ export class MemoryStore {
 
   private resolveSafe(relPath: string): string {
     const normalized = relPath.replace(/^\/+/, '');
-    const full = path.resolve(this.memoryDir, normalized);
-    if (!full.startsWith(path.resolve(this.memoryDir))) {
+    const root = path.resolve(this.memoryDir);
+    const full = path.resolve(root, normalized);
+    const relative = path.relative(root, full);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
       throw new Error(`Invalid memory path outside memoryDir: ${relPath}`);
     }
     return full;
@@ -80,5 +82,47 @@ export class MemoryStore {
     ]
       .join('\n')
       .trim();
+  }
+
+  /**
+   * Full-text keyword search across all persisted Markdown memory files.
+   * Solves implicit cross-file recall when the query keyword is in file body rather than filename.
+   */
+  searchMemory(
+    query: string,
+    limit = 5
+  ): Array<{ path: string; score: number; snippet: string }> {
+    const cleaned = query.trim().toLowerCase();
+    if (!cleaned) return [];
+    const terms = cleaned.split(/\s+/).filter(Boolean);
+    const files = this.listFiles();
+    const hits: Array<{ path: string; score: number; snippet: string }> = [];
+
+    for (const relPath of files) {
+      const content = this.readFile(relPath);
+      if (!content) continue;
+      const lowerPath = relPath.toLowerCase();
+      const lowerContent = content.toLowerCase();
+
+      let score = 0;
+      if (lowerPath.includes(cleaned)) score += 10;
+      if (lowerContent.includes(cleaned)) score += 8;
+
+      for (const term of terms) {
+        if (lowerPath.includes(term)) score += 3;
+        if (lowerContent.includes(term)) score += 2;
+      }
+
+      if (score > 0) {
+        const idx = lowerContent.indexOf(cleaned);
+        const termIdx = idx >= 0 ? idx : lowerContent.indexOf(terms[0] ?? '');
+        const start = Math.max(0, termIdx - 60);
+        const end = Math.min(content.length, (termIdx >= 0 ? termIdx : 0) + 140);
+        const snippet = content.slice(start, end).replace(/\s+/g, ' ').trim();
+        hits.push({ path: relPath, score, snippet });
+      }
+    }
+
+    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 }

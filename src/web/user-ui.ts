@@ -42,8 +42,124 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       background: var(--bg);
       color: var(--text);
       display: flex;
+      flex-direction: row;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .sidebar {
+      width: 248px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
       flex-direction: column;
       height: 100vh;
+      transition: margin-left 0.2s ease;
+    }
+    body.sidebar-collapsed .sidebar {
+      margin-left: -248px;
+    }
+    .sidebar-top {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .new-chat-btn {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: all 0.15s;
+    }
+    .new-chat-btn:hover {
+      border-color: var(--accent);
+      background: var(--surface-hover);
+    }
+    .sidebar-section {
+      padding: 10px 14px 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 0 8px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .session-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .session-item:hover {
+      background: var(--surface-hover);
+    }
+    .session-item.active {
+      background: rgba(37,99,235,0.12);
+      color: var(--accent);
+      font-weight: 500;
+    }
+    .session-title {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .session-del {
+      opacity: 0;
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 13px;
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 5px;
+      line-height: 1;
+    }
+    .session-item:hover .session-del { opacity: 1; }
+    .session-del:hover { color: var(--urgent); background: rgba(239,68,68,0.12); }
+    .main-shell {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      position: relative;
+    }
+    .sidebar-toggle {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+    }
+    .sidebar-toggle:hover { background: var(--surface-hover); }
+    @media (max-width: 768px) {
+      .sidebar { position: fixed; z-index: 60; left: 0; top: 0; bottom: 0; box-shadow: 4px 0 20px rgba(0,0,0,0.18); }
     }
     header {
       height: 56px;
@@ -255,7 +371,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     @keyframes pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
 
     .composer-wrap {
-      position: fixed;
+      position: absolute;
       bottom: clamp(48px, 7vh, 88px); left: 0; right: 0;
       background: transparent;
       padding: 0 16px;
@@ -437,28 +553,46 @@ export const USER_UI_HTML = `<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span class="online-dot"></span>
-      <span>Personal Agent</span>
-      <select class="model-select" id="modelPicker" onchange="switchModel(this.value)" title="一键热切换主模型"></select>
-      <span class="status-pill" id="modelStatus">7×24 在线</span>
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-top">
+      <button class="new-chat-btn" onclick="startNewChat()">➕ 新建对话</button>
     </div>
-    <div class="header-actions">
-      <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
-      <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
-      <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
+    <div class="sidebar-section">固定视图</div>
+    <div style="padding: 0 8px 4px">
+      <div class="session-item" id="sessionMain" onclick="selectSession('main')" title="包含 7×24 主动提醒、简报与默认对话">
+        <span class="session-title">🏠 主对话（含主动推送）</span>
+      </div>
     </div>
-  </header>
+    <div class="sidebar-section">历史会话</div>
+    <div class="session-list" id="sessionList"></div>
+  </aside>
 
-  <main id="scrollArea">
-    <div class="chat-container" id="chatContainer"></div>
-  </main>
+  <div class="main-shell">
+    <header>
+      <div class="brand">
+        <button class="sidebar-toggle" onclick="toggleSidebar()" title="展开/收起会话列表">☰</button>
+        <span class="online-dot"></span>
+        <span>Personal Agent</span>
+        <select class="model-select" id="modelPicker" onchange="switchModel(this.value)" title="一键热切换主模型"></select>
+        <span class="status-pill" id="modelStatus">7×24 在线</span>
+      </div>
+      <div class="header-actions">
+        <button class="btn-ghost" onclick="startNewChat()">➕ 新对话</button>
+        <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
+        <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
+        <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
+      </div>
+    </header>
 
-  <div class="composer-wrap">
-    <div class="composer">
-      <textarea id="input" rows="1" placeholder="随时发消息，比如：今天有什么新消息？/ 帮我定个提醒 / 记住我关注 AI Agent…" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
-      <button class="send-btn" id="sendBtn" onclick="sendMessage()">发送</button>
+    <main id="scrollArea">
+      <div class="chat-container" id="chatContainer"></div>
+    </main>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="随时发消息，比如：今天有什么新消息？/ 帮我定个提醒 / 记住我关注 AI Agent…" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+        <button class="send-btn" id="sendBtn" onclick="sendMessage()">发送</button>
+      </div>
     </div>
   </div>
 
@@ -504,6 +638,82 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     let lastRenderKey = '';
     let waitingReply = false;
     let isStreaming = false;
+    let currentSessionId = localStorage.getItem('always_online_session_id') || 'main';
+    let cachedSessions = [];
+
+    function toggleSidebar() {
+      document.body.classList.toggle('sidebar-collapsed');
+    }
+
+    function renderSessionList() {
+      const mainEl = document.getElementById('sessionMain');
+      if (mainEl) mainEl.classList.toggle('active', currentSessionId === 'main');
+      const listEl = document.getElementById('sessionList');
+      if (!listEl) return;
+      if (!cachedSessions.length) {
+        listEl.innerHTML = '<div style="padding:10px 12px;font-size:12px;color:var(--muted)">暂无独立会话，点上方「新建对话」开始</div>';
+        return;
+      }
+      listEl.innerHTML = cachedSessions.map(s => \`
+        <div class="session-item \${s.id === currentSessionId ? 'active' : ''}" onclick="selectSession('\${esc(s.id)}')">
+          <span class="session-title" title="\${esc(s.title)}">💬 \${esc(s.title)}</span>
+          <button class="session-del" title="删除会话" onclick="event.stopPropagation(); deleteSession('\${esc(s.id)}')">✕</button>
+        </div>
+      \`).join('');
+    }
+
+    async function loadSessions() {
+      try {
+        const res = await fetch('/api/v1/sessions');
+        const data = await res.json();
+        cachedSessions = data.sessions || [];
+        if (currentSessionId !== 'main' && !cachedSessions.some(s => s.id === currentSessionId)) {
+          currentSessionId = 'main';
+          localStorage.setItem('always_online_session_id', 'main');
+        }
+        renderSessionList();
+      } catch {}
+    }
+
+    async function selectSession(id) {
+      if (isStreaming) return;
+      currentSessionId = id;
+      localStorage.setItem('always_online_session_id', id);
+      lastRenderKey = '';
+      waitingReply = false;
+      renderSessionList();
+      await loadHistory(true);
+    }
+
+    async function startNewChat() {
+      if (isStreaming) return;
+      const res = await fetch('/api/v1/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '新对话' }),
+      });
+      const data = await res.json();
+      if (data.session?.id) {
+        currentSessionId = data.session.id;
+        localStorage.setItem('always_online_session_id', currentSessionId);
+        lastRenderKey = '';
+        waitingReply = false;
+        await loadSessions();
+        await loadHistory(true);
+        document.getElementById('input')?.focus();
+      }
+    }
+
+    async function deleteSession(id) {
+      await fetch('/api/v1/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (currentSessionId === id) {
+        currentSessionId = 'main';
+        localStorage.setItem('always_online_session_id', 'main');
+        lastRenderKey = '';
+      }
+      await loadSessions();
+      await loadHistory(true);
+    }
 
     async function loadModels() {
       try {
@@ -571,7 +781,8 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     async function loadHistory(forceScroll = false) {
       if (isStreaming) return;
       try {
-        const res = await fetch('/api/v1/chat-history');
+        const qs = '?sessionId=' + encodeURIComponent(currentSessionId);
+        const res = await fetch('/api/v1/chat-history' + qs);
         const data = await res.json();
         const tok = data.usageToday ? ((data.usageToday.inputTokens + data.usageToday.outputTokens) / 1000).toFixed(1) + 'k tok' : '';
         document.getElementById('modelStatus').textContent = data.llmConfigured
@@ -704,7 +915,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         const res = await fetch('/api/v1/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, sessionId: currentSessionId }),
         });
 
         const reader = res.body.getReader();
@@ -751,6 +962,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         isStreaming = false;
         sendBtn.disabled = false;
         lastRenderKey = '';
+        await loadSessions();
         await loadHistory(true);
       }
     }
@@ -810,6 +1022,13 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         setupType: 'xhs-qr',
       },
       // 邮箱
+      {
+        id: 'agent-mail', category: '邮箱', name: 'Agent Mail (QQ 邮箱)', subtitle: '官方 @agent.qq.com · 零授权码一键授权', icon: '⚡',
+        canDoTitle: '专属 Agent 邮箱自动收发与监听',
+        canDoDesc: '通过腾讯 QQ 邮箱官方 agently-cli 一键微信/QQ 授权，免开 IMAP、免填授权码，新邮件自动巡检处理，发邮件自动触发审批。',
+        authNote: '腾讯官方 OAuth 授权，凭据保存在系统钥匙串中，绝不触碰你的登录密码。',
+        setupType: 'agent-mail-oauth',
+      },
       {
         id: 'qq-mail', category: '邮箱', name: 'QQ邮箱', subtitle: '收发邮件、查找重要信息', icon: '✉️',
         canDoTitle: '在对话里查看邮件',
@@ -1007,6 +1226,15 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         document.getElementById('setupPage').classList.add('open');
         loadWechatQr();
         return;
+      } else if (item.setupType === 'agent-mail-oauth') {
+        body += \`
+          <div class="guide-box" style="text-align:center">
+            <div style="font-size:14px;font-weight:600;margin-bottom:6px">QQ 邮箱 Agent Mail 一键授权</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">点击下方按钮生成官方授权链接，在浏览器中用微信/QQ 完成授权后将自动关闭并返回，无需填写任何授权码。</div>
+            <button class="btn-full" id="amBtn" style="margin-top:0;border-radius:10px" onclick="launchAgentMail()">⚡ 去腾讯官方授权 Agent Mail</button>
+            <div id="amMsg" style="font-size:12px;color:var(--muted);margin-top:10px;word-break:break-all"></div>
+          </div>
+        \`;
       } else if (item.setupType === 'feishu-cli') {
         body += \`
           <div class="guide-box" style="text-align:center">
@@ -1188,6 +1416,48 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       }
     }
 
+    async function launchAgentMail() {
+      if (wxPollTimer) { clearInterval(wxPollTimer); wxPollTimer = null; }
+      const btn = document.getElementById('amBtn');
+      const msg = document.getElementById('amMsg');
+      btn.disabled = true;
+      msg.style.color = 'var(--muted)';
+      msg.textContent = '正在启动 agently-cli 获取官方授权链接…';
+      try {
+        const res = await fetch('/api/v1/agent-mail/login', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '拉起失败');
+        msg.innerHTML = '请点击或复制以下链接在浏览器中完成授权：<div class="code-box" style="margin-top:6px"><a href="' + esc(data.authUrl) + '" target="_blank" style="color:var(--accent)">' + esc(data.authUrl) + '</a></div>';
+        window.open(data.authUrl, '_blank');
+
+        wxPollTimer = setInterval(async () => {
+          try {
+            const stRes = await fetch('/api/v1/agent-mail/status');
+            const st = await stRes.json();
+            if (st.connected) {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--ok)';
+              msg.textContent = '✅ 邮箱 ' + (st.email || '') + ' 已授权成功！正在自动返回…';
+              setTimeout(async () => {
+                closeSetup();
+                await openConnections();
+                switchStoreTab('connected');
+              }, 900);
+            } else if (st.status === 'error') {
+              clearInterval(wxPollTimer); wxPollTimer = null;
+              msg.style.color = 'var(--urgent)';
+              msg.textContent = '❌ ' + (st.error || '授权失败，请重试');
+              btn.disabled = false;
+            }
+          } catch {}
+        }, 2000);
+      } catch (err) {
+        msg.style.color = 'var(--urgent)';
+        msg.textContent = '❌ ' + (err.message || err);
+        btn.disabled = false;
+      }
+    }
+
     async function launchFeishuCli() {
       if (wxPollTimer) { clearInterval(wxPollTimer); wxPollTimer = null; }
       const btn = document.getElementById('feishuCliBtn');
@@ -1247,6 +1517,15 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       let payload = {};
       if (item.setupType === 'imap') {
         payload = { email: document.getElementById('f_email').value, authCode: document.getElementById('f_code').value };
+      } else if (item.setupType === 'agent-mail-oauth') {
+        body += \`
+          <div class="guide-box" style="text-align:center">
+            <div style="font-size:14px;font-weight:600;margin-bottom:6px">QQ 邮箱 Agent Mail 一键授权</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">点击下方按钮生成官方授权链接，在浏览器中用微信/QQ 完成授权后将自动关闭并返回，无需填写任何授权码。</div>
+            <button class="btn-full" id="amBtn" style="margin-top:0;border-radius:10px" onclick="launchAgentMail()">⚡ 去腾讯官方授权 Agent Mail</button>
+            <div id="amMsg" style="font-size:12px;color:var(--muted);margin-top:10px;word-break:break-all"></div>
+          </div>
+        \`;
       } else if (item.setupType === 'feishu-cli') {
         payload = {
           appId: document.getElementById('f_appid').value,
@@ -1292,6 +1571,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       openConnections();
     }
 
+    loadSessions();
     loadModels();
     loadHistory(true);
     setInterval(() => loadHistory(false), 2000);

@@ -4,6 +4,7 @@ import { pollRssFeeds } from './rss.js';
 import { pollGitHub } from './github.js';
 import { pollImapEmails } from './imap.js';
 import { pollCalendarFeeds } from './caldav.js';
+import { AgentMailWatcher, getAgentMailStatus, pollAgentMailInbox } from '../../auth/agent-mail.js';
 import type { PullConnector } from '../types.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -16,6 +17,9 @@ const log = createLogger('pull-scheduler');
  */
 export class PullConnectorScheduler {
   private intervals: NodeJS.Timeout[] = [];
+  private imapInterval: NodeJS.Timeout | null = null;
+  private agentMailInterval: NodeJS.Timeout | null = null;
+  private agentMailWatcher: AgentMailWatcher | null = null;
   private customConnectors: PullConnector[] = [];
 
   constructor(
@@ -58,17 +62,13 @@ export class PullConnectorScheduler {
     }
 
     if (imap.enabled) {
-      const run = async () => {
-        const added = await pollImapEmails(this.config.env, imap, this.db);
-        if (added > 0) {
-          log.info(`IMAP pulled ${added} new email(s)`);
-          this.onNewEvents();
-        }
-      };
-      void run();
-      this.intervals.push(setInterval(() => void run(), imap.intervalMinutes * 60_000));
-      log.info(`IMAP connector scheduled every ${imap.intervalMinutes}m`);
+      this.startOrRestartImap(imap.intervalMinutes);
     }
+
+    // Auto-start QQ Agent Mail real-time +watch listener if already authorized
+    void getAgentMailStatus().then((st) => {
+      if (st.connected) this.startOrRestartAgentMail();
+    });
 
     if (calendar.enabled && calendar.feeds.length > 0) {
       const run = async () => {
@@ -97,7 +97,70 @@ export class PullConnectorScheduler {
     }
   }
 
+  /**
+   * Dynamically starts or restarts periodic IMAP polling immediately after a user connects
+   * QQ/163/custom email in the Web UI — zero server restart required.
+   */
+  startOrRestartImap(intervalMinutes = 5) {
+    this.stopImap();
+    const imapCfg = this.config.sources.connectors.imap;
+    const run = async () => {
+      const added = await pollImapEmails(imapCfg, this.db);
+      if (added > 0) {
+        log.info(`IMAP pulled ${added} new email(s)`);
+        this.onNewEvents();
+      }
+    };
+    void run();
+    this.imapInterval = setInterval(() => void run(), intervalMinutes * 60_000);
+    log.info(`IMAP email watcher active (polling every ${intervalMinutes}m)`);
+  }
+
+  stopImap() {
+    if (this.imapInterval) {
+      clearInterval(this.imapInterval);
+      this.imapInterval = null;
+      log.info('IMAP email watcher stopped');
+    }
+  }
+
+  startOrRestartAgentMail(fallbackIntervalMinutes = 15) {
+    this.stopAgentMail();
+
+    // 1. Start real-time push listener via `agently-cli message +watch` (NDJSON)
+    this.agentMailWatcher = new AgentMailWatcher(this.db, this.onNewEvents);
+    void this.agentMailWatcher.start();
+
+    // 2. Run one initial sync + low-frequency reconciliation fallback (idempotent)
+    const syncOnce = async () => {
+      const added = await pollAgentMailInbox(this.db);
+      if (added > 0) {
+        log.info(`QQ Agent Mail sync pulled ${added} new email(s)`);
+        this.onNewEvents();
+      }
+    };
+    void syncOnce();
+    this.agentMailInterval = setInterval(() => void syncOnce(), fallbackIntervalMinutes * 60_000);
+    log.info(
+      `QQ Agent Mail real-time +watch active (with ${fallbackIntervalMinutes}m reconciliation fallback)`
+    );
+  }
+
+  stopAgentMail() {
+    if (this.agentMailWatcher) {
+      this.agentMailWatcher.stop();
+      this.agentMailWatcher = null;
+    }
+    if (this.agentMailInterval) {
+      clearInterval(this.agentMailInterval);
+      this.agentMailInterval = null;
+      log.info('QQ Agent Mail watcher stopped');
+    }
+  }
+
   stop() {
+    this.stopImap();
+    this.stopAgentMail();
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
     log.info('PullConnectorScheduler stopped');

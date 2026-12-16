@@ -9,9 +9,10 @@ import { SkillRegistry } from '../src/core/skills.js';
 import { PermissionManager } from '../src/core/permissions.js';
 import { TimerDaemon } from '../src/runtime/timer-daemon.js';
 import { OutboxDispatcher, isWithinQuietHours } from '../src/runtime/outbox-dispatcher.js';
+import { computeCompactionPlan } from '../src/core/harness.js';
 import type { ChannelAdapter, OutboundMessage } from '../src/channels/types.js';
 
-describe('Anthropic Always-On Agent 5 Primitives', () => {
+describe('Always-Online 5 Primitives', () => {
   let db: AgentDatabase | undefined;
 
   afterEach(() => {
@@ -171,5 +172,50 @@ describe('Anthropic Always-On Agent 5 Primitives', () => {
     assert.ok(names.includes('daily-digest'));
     assert.ok(names.includes('express-tracker'));
     assert.ok(registry.loadSkillContent('daily-digest')?.includes('每日简报合成规范'));
+  });
+
+  it('7. Token-budget High/Low Watermark compaction preserves Prompt Cache and advances cursor', () => {
+    db = new AgentDatabase(':memory:');
+    const sess = db.createSession('双水位测试会话');
+
+    // Case A: 20 tiny turns (well below 8,000 token high watermark) -> must NOT trigger compaction
+    const tinyTurns = Array.from({ length: 20 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `收到 #${i}`,
+      createdAt: new Date(Date.now() + i * 1000).toISOString(),
+    }));
+    const tinyPlan = computeCompactionPlan(tinyTurns, 8000, 3000, 4);
+    assert.equal(tinyPlan.shouldCompact, false);
+    assert.equal(tinyPlan.turnsToCompact.length, 0);
+
+    // Case B: 10 heavy turns (~1,000 tokens each -> ~10,000 tokens >= 8,000) -> batch compact oldest down to ~3,000 tok
+    const heavyTurns = Array.from({ length: 10 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `长上下文消息_${i}_` + '字'.repeat(2200),
+      createdAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+    }));
+    const heavyPlan = computeCompactionPlan(heavyTurns, 8000, 3000, 4);
+    assert.equal(heavyPlan.shouldCompact, true);
+    assert.equal(heavyPlan.retainedTurns.length, 4);
+    assert.equal(heavyPlan.turnsToCompact.length, 6);
+    assert.equal(heavyPlan.newCursorAt, heavyTurns[5].createdAt);
+
+    // Verify DB cursor filters out compacted messages while keeping newer turns intact
+    const enq1 = db.enqueueEvent({
+      idempotencyKey: 'wm:1',
+      sourceType: 'web_message',
+      sourceId: 'web',
+      sessionId: sess.id,
+      title: 'Web',
+      content: '旧消息1',
+    });
+    assert.equal(enq1.inserted, true);
+    const oldTurns = db.getSessionRecentTurns(sess.id, 100);
+    assert.equal(oldTurns.length, 1);
+
+    // Advance cursor to oldTurns[0].createdAt -> subsequent read sees 0 old messages until new ones arrive
+    db.updateSessionSummaryWithCursor(sess.id, '已压缩旧消息1', oldTurns[0].createdAt);
+    assert.equal(db.getSessionRecentTurns(sess.id, 100).length, 0);
+    assert.equal(db.getSessionSummary(sess.id), '已压缩旧消息1');
   });
 });

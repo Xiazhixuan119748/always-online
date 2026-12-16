@@ -2,7 +2,7 @@ import { generateText, generateObject, streamText, tool } from 'ai';
 import { z } from 'zod';
 import { CronExpressionParser } from 'cron-parser';
 import type { AgentDatabase, InboxEvent } from '../db/index.js';
-import type { ModelRouter } from './llm.js';
+import { isTransientUpstreamError, type ModelRouter } from './llm.js';
 import type { MemoryStore } from './memory.js';
 import type { SkillRegistry } from './skills.js';
 import type { PermissionManager } from './permissions.js';
@@ -13,6 +13,15 @@ import {
   executeAllowedCli,
   type AllowedCliTool,
 } from '../tools/safe-cli.js';
+import {
+  classifyShellCommand,
+  executeWorkspaceShell,
+  getWorkspaceDir,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  searchWeb,
+  writeWorkspaceFile,
+} from '../tools/workspace-tools.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('harness');
@@ -32,12 +41,95 @@ const TriageSchema = z.object({
     .describe('If needsAutonomousAction is true, briefly describe what the agent should do'),
 });
 
+export function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 2.2));
+}
+
+export interface CompactionPlan<T extends { content: string; createdAt: string }> {
+  shouldCompact: boolean;
+  activeTokens: number;
+  turnsToCompact: T[];
+  retainedTurns: T[];
+  newCursorAt: string | null;
+}
+
 /**
- * Transparent single-threaded Master Run Loop (Anthropic "write your own harness" philosophy).
+ * Token-budget High/Low Watermark compaction planner:
+ * - Only triggers when uncompacted active history reaches `highWatermarkTokens`.
+ * - Compacts the oldest batch down to `lowWatermarkTokens` (always retaining at least `minRetainTurns`),
+ *   keeping `sessions.summary` frozen between watermarks to preserve Prompt Cache hits.
+ */
+export function computeCompactionPlan<T extends { content: string; createdAt: string }>(
+  turns: T[],
+  highWatermarkTokens = 8000,
+  lowWatermarkTokens = 3000,
+  minRetainTurns = 4
+): CompactionPlan<T> {
+  const activeTokens = turns.reduce((sum, t) => sum + estimateTokens(t.content), 0);
+  if (activeTokens < highWatermarkTokens || turns.length <= minRetainTurns) {
+    return {
+      shouldCompact: false,
+      activeTokens,
+      turnsToCompact: [],
+      retainedTurns: turns,
+      newCursorAt: null,
+    };
+  }
+
+  let retainedTokens = 0;
+  let splitIdx = turns.length;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const retainedCount = turns.length - i;
+    const tok = estimateTokens(turns[i].content);
+    if (retainedCount > minRetainTurns && retainedTokens + tok > lowWatermarkTokens) {
+      break;
+    }
+    retainedTokens += tok;
+    splitIdx = i;
+  }
+
+  // Ensure we compact at least 2 oldest messages when high watermark is breached
+  if (splitIdx < 2 && turns.length >= minRetainTurns + 2) {
+    splitIdx = turns.length - minRetainTurns;
+  }
+  if (splitIdx <= 0) {
+    return {
+      shouldCompact: false,
+      activeTokens,
+      turnsToCompact: [],
+      retainedTurns: turns,
+      newCursorAt: null,
+    };
+  }
+
+  const turnsToCompact = turns.slice(0, splitIdx);
+  const retainedTurns = turns.slice(splitIdx);
+  return {
+    shouldCompact: true,
+    activeTokens,
+    turnsToCompact,
+    retainedTurns,
+    newCursorAt: turnsToCompact[turnsToCompact.length - 1].createdAt,
+  };
+}
+
+/**
+ * Transparent single-threaded Master Run Loop.
  * Wakes up for a discrete event, executes with Memory + Skills + Tools + Permissions,
  * writes results to Outbox / Memory / Timers, then goes back to sleep.
  */
 export class AgentHarness {
+  private readonly compactingSessions = new Set<string>();
+  // Tuned for 256K-context models: trigger async compaction at 48K active tokens, compact down to 16K
+  private readonly highWatermarkTokens = Math.max(
+    4000,
+    Number(process.env.CONTEXT_HIGH_WATERMARK_TOKENS || 48000)
+  );
+  private readonly lowWatermarkTokens = Math.min(
+    Math.floor(this.highWatermarkTokens * 0.6),
+    Math.max(1000, Number(process.env.CONTEXT_LOW_WATERMARK_TOKENS || 16000))
+  );
+
   constructor(
     private readonly db: AgentDatabase,
     private readonly router: ModelRouter,
@@ -92,26 +184,51 @@ export class AgentHarness {
       return;
     }
 
-    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, this.router.getModelName('fast'));
+    const fastModel = this.router.getModelName('fast');
+    const runId = this.db.startRun(event.id, `triage:${event.source_type}`, fastModel);
     try {
       const profile = this.memory.readFile('PROFILE.md') ?? '';
-      const result = await generateObject({
-        model: this.router.getModel('fast'),
-        schema: TriageSchema,
-        system: [
-          '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
-          '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
-          '',
-          profile,
-        ].join('\n'),
-        prompt: [
-          `来源类型: ${event.source_type} (${event.source_id})`,
-          `发送者: ${event.sender ?? '未知'}`,
-          `标题: ${event.title}`,
-          `链接: ${event.url ?? '无'}`,
-          `正文:\n${event.content.slice(0, 3000)}`,
-        ].join('\n'),
-      });
+      const triageSystem = [
+        '你是个人情报初筛器。根据用户的兴趣画像和规则，对单条新入库信息打分并分级（P0/P1/P2）。',
+        '严格遵守：只有真正紧急（验证码、取件码、账单异常、服务告警、临近日程）才标 P0；有阅读价值的标 P1；广告/噪音标 P2。',
+        '',
+        profile,
+      ].join('\n');
+      const triagePrompt = [
+        `来源类型: ${event.source_type} (${event.source_id})`,
+        `发送者: ${event.sender ?? '未知'}`,
+        `标题: ${event.title}`,
+        `链接: ${event.url ?? '无'}`,
+        `正文:\n${event.content.slice(0, 3000)}`,
+      ].join('\n');
+
+      let result;
+      try {
+        result = await generateObject({
+          model: this.router.getModelByName(fastModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      } catch (primaryErr) {
+        const smartModel = this.router.getModelName('smart');
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? smartModel !== fastModel
+            ? smartModel
+            : this.router.getFallbackModelName(fastModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(
+          `Triage model "${fastModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+        );
+        result = await generateObject({
+          model: this.router.getModelByName(fallbackModel),
+          schema: TriageSchema,
+          system: triageSystem,
+          prompt: triagePrompt,
+        });
+      }
 
       const { priority, score, reason, shortSummary, needsAutonomousAction, actionHint } =
         result.object;
@@ -164,23 +281,16 @@ export class AgentHarness {
     }
   ): Promise<void> {
     const prompt = [
-      '【外界新事件触发 — 请自主决策并处理】',
-      `来源：${event.source_type} (${event.source_id})`,
-      `发送者：${event.sender ?? '未知'}`,
-      `优先级：${triage.priority}`,
-      `标题：${event.title}`,
-      `链接：${event.url ?? '无'}`,
-      `初筛建议动作：${triage.actionHint || '根据用户画像判断是否需要记录、设提醒或主动通知用户'}`,
-      `原始内容：\n${event.content.slice(0, 3500)}`,
+      `【新事件】${event.source_type} (${event.source_id}) | 优先级: ${triage.priority} | 发送者: ${event.sender ?? '未知'}`,
+      `标题: ${event.title}`,
+      event.url ? `链接: ${event.url}` : '',
+      `初筛线索: ${triage.actionHint || triage.shortSummary}`,
+      `内容:\n${event.content.slice(0, 3500)}`,
       '',
-      '你可以自主完成以下动作：',
-      '1. 若匹配某个 Skill（如 express-tracker / deep-read），先调用 load_skill 读取规范再执行；',
-      '2. 若值得长期记录（如快递单号、重要信息、待办），调用 write_memory 写入 memory/TOPICS/；',
-      '3. 若需要后续跟进（如快递签收检查、临近日程提醒），调用 set_timer 设定未来唤醒；',
-      '4. 若需要主动告诉用户（P0 紧急信息必发；或你认为用户现在需要知道），调用 notify_user 主动发消息；',
-      '5. 若涉及外部高风险动作，调用对应工具会挂起等待用户审批；',
-      '6. 如果仅需后台静默处理完毕、不需要打扰用户，则无需调用 notify_user。',
-    ].join('\n');
+      '请结合运行环境原语与用户画像自主决定如何处理（记录记忆、设提醒、调用工具、或调用 notify_user 主动通知；若无需打扰用户则静默完成即可）。',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     await this.runInteractiveLoop({
       event,
@@ -294,7 +404,7 @@ export class AgentHarness {
     if (approvalMatch) {
       const decision = approvalMatch[1].toLowerCase() === 'approve' ? 'approved' : 'rejected';
       const approvalId = approvalMatch[2];
-      await this.processApprovalDecision(approvalId, decision, chatId, channel);
+      await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
       this.db.markEventStatus(event.id, 'done');
       return;
     }
@@ -317,7 +427,7 @@ export class AgentHarness {
     const channel = (meta.channel as string | undefined) || 'feishu';
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
 
-    await this.processApprovalDecision(approvalId, decision, chatId, channel);
+    await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
     this.db.markEventStatus(event.id, 'done');
   }
 
@@ -325,7 +435,8 @@ export class AgentHarness {
     approvalId: string,
     decision: 'approved' | 'rejected',
     chatId?: string,
-    channel = 'feishu'
+    channel = 'feishu',
+    triggerEvent?: InboxEvent
   ) {
     const row = this.db.getApproval(approvalId);
     if (!row) {
@@ -399,21 +510,96 @@ export class AgentHarness {
     if (row.tool_name === 'run_cli') {
       try {
         const args = JSON.parse(row.tool_args) as { tool: AllowedCliTool; args: string[] };
+        const snapshot = row.context_snapshot
+          ? (JSON.parse(row.context_snapshot) as { userPrompt?: string; sessionId?: string })
+          : {};
         const res = await executeAllowedCli(args.tool, args.args);
+        const rawOut = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
+          sessionId: snapshot.sessionId,
           urgency: 'immediate',
           title: `✅ 已执行 CLI：${args.tool} ${args.args.join(' ')}`,
-          body: res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`,
+          body: rawOut,
         });
+
+        // Resume the agent loop so multi-step tasks continue after approval instead of stopping halfway
+        if (this.router.isConfigured() && snapshot.userPrompt && triggerEvent) {
+          await this.runInteractiveLoop({
+            event: { ...triggerEvent, session_id: snapshot.sessionId ?? triggerEvent.session_id },
+            channel,
+            chatId: row.chat_id ?? chatId,
+            userPrompt: [
+              `【审批后继续执行】`,
+              `用户原始请求：${snapshot.userPrompt}`,
+              `刚刚已批准并执行命令：\`${args.tool} ${args.args.join(' ')}\`（exitCode=${res.exitCode}）`,
+              `命令输出：\n${rawOut.slice(0, 3500)}`,
+              '',
+              '请根据用户原始请求判断：如果任务还差后续步骤（例如刚才只是查参数/准备步骤，还没真正完成创建/发送），请立刻继续调用工具把事情做完；如果已经完成，请用简洁中文向用户汇报最终结果（包含链接或关键信息）。',
+            ].join('\n'),
+            urgency: 'immediate',
+            replyTitle: '🤖 Personal Agent',
+          });
+        }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
           urgency: 'immediate',
           title: `❌ CLI 执行失败`,
-          body: err instanceof Error ? err.message : String(err),
+          body: msg,
+        });
+      }
+      return;
+    }
+
+    if (row.tool_name === 'run_shell') {
+      try {
+        const args = JSON.parse(row.tool_args) as { command: string };
+        const snapshot = row.context_snapshot
+          ? (JSON.parse(row.context_snapshot) as { userPrompt?: string; sessionId?: string })
+          : {};
+        const wsDir = getWorkspaceDir();
+        const res = await executeWorkspaceShell(wsDir, args.command);
+        const rawOut = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+
+        this.db.enqueueOutbox({
+          channel,
+          chatId: row.chat_id ?? chatId,
+          sessionId: snapshot.sessionId,
+          urgency: 'immediate',
+          title: `✅ 已在工作区执行 Shell`,
+          body: `命令：\`${args.command}\`\n\n\`\`\`\n${rawOut.slice(0, 3500)}\n\`\`\``,
+        });
+
+        if (this.router.isConfigured() && snapshot.userPrompt && triggerEvent) {
+          await this.runInteractiveLoop({
+            event: { ...triggerEvent, session_id: snapshot.sessionId ?? triggerEvent.session_id },
+            channel,
+            chatId: row.chat_id ?? chatId,
+            userPrompt: [
+              `【审批后继续执行】`,
+              `用户原始请求：${snapshot.userPrompt}`,
+              `刚刚已在隔离工作区执行 Shell 命令：\`${args.command}\`（exitCode=${res.exitCode}）`,
+              `输出：\n${rawOut.slice(0, 3500)}`,
+              '',
+              '请根据用户原始请求判断：若还需继续写文件、修正脚本或执行下一步，请继续调用工具；若已完成请用简洁中文汇报最终结果。',
+            ].join('\n'),
+            urgency: 'immediate',
+            replyTitle: '🤖 Personal Agent',
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.db.enqueueOutbox({
+          channel,
+          chatId: row.chat_id ?? chatId,
+          urgency: 'immediate',
+          title: `❌ Shell 执行失败`,
+          body: msg,
         });
       }
       return;
@@ -429,18 +615,47 @@ export class AgentHarness {
   }
 
   /**
-   * FreeHand-inspired Token & Usage Meter injected into every system prompt
-   * so frontier models stay cost-aware across 24/7 operation.
+   * FreeHand-inspired concise (~200-word) runtime environment brief.
+   * Tells frontier models what primitives exist without rigid step-by-step choreography.
    */
-  private buildMeterContext(): string {
+  private buildRuntimePrompt(sessionSummary?: string): string {
+    return [
+      '## 运行环境（Always-Online 5-Primitives Runtime）',
+      '你是常驻在用户本机的 7×24 个人助理。你拥有以下原语与能力，自行决定何时组合使用：',
+      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）会自动挂起审批卡片，审批通过后在脱敏环境中执行并续跑。',
+      '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令与 `--help` 自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
+      '- **自管理上下文与记忆（`manage_context` / `read_memory` / `search_memory` / `write_memory`）**：可随时整理当前会话摘要，或检索/沉淀长期偏好、待办与事实到 `memory/`。',
+      '- **按需技能与主动调度（`load_skill` / `set_timer` / `notify_user`）**：按需加载 `skills/` 规范，按需设定未来定时唤醒或主动推送。',
+      '- **高风险审批边界**：涉及外呼电话（`make_phone_call`）或 CLI 写操作时系统会自动挂起等用户确认，无需反复追问。',
+      sessionSummary ? `\n## 当前会话自管理摘要\n${sessionSummary}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  /**
+   * FreeHand-inspired live Meter injected into every system prompt:
+   * exposes context size, elapsed time, cumulative tokens & estimated cost.
+   */
+  private buildMeterContext(opts?: {
+    contextChars?: number;
+    turnCount?: number;
+    sessionId?: string;
+    startedAtMs?: number;
+  }): string {
     const usage = this.db.getUsageSummaryToday();
     const fb = this.db.getFeedbackStats();
+    const estCostUsd = (usage.inputTokens * 3 + usage.outputTokens * 15) / 1_000_000;
+    const estCtxTokens = opts?.contextChars ? Math.ceil(opts.contextChars / 2.2) : 0;
+    const elapsedMs = opts?.startedAtMs ? Math.max(0, Date.now() - opts.startedAtMs) : 0;
+
     return [
-      `## 运行计量表（Meter）`,
-      `- 当前时间：${new Date().toISOString()}`,
-      `- 主模型：${this.router.getModelName('smart')} | 初筛模型：${this.router.getModelName('fast')}`,
-      `- 今日累计：${usage.runs} 次运行，输入 ${usage.inputTokens} tokens，输出 ${usage.outputTokens} tokens`,
-      fb.total > 0 ? `- 用户反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
+      `## 实时计量器（Meter）`,
+      `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（游标后未压缩 ${opts.turnCount} 条消息）` : ''}`,
+      `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
+      `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${this.lowWatermarkTokens} / ${this.highWatermarkTokens} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
+      `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
+      fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -453,6 +668,7 @@ export class AgentHarness {
     runId: string;
     channel: string;
     chatId?: string;
+    sessionId?: string;
     userPrompt: string;
     onDeferred: (approvalId: string) => void;
     onNotified: () => void;
@@ -483,10 +699,10 @@ export class AgentHarness {
       }),
       run_cli: tool({
         description:
-          '受控 CLI 执行器（白名单仅放行 douyin-open-cli 与 lark-cli）。只读查询（如查抖音收藏 user / 作品 video / auth status，或查飞书文档/日程）直接执行；任何写入/发布/删除操作会自动挂起审批卡片，由用户确认后执行。',
+          '受控 CLI 执行器（白名单放行 douyin-open-cli、lark-cli 与 QQ Agent Mail 的 agently-cli）。只读查询（如查抖音收藏、飞书文档、agently-cli +me / message +list / +read / +search）自动执行；任何写入/发布/发邮件/删除操作（如 +send / +reply / +delete）自动挂起审批卡片，由用户确认后执行。',
         parameters: z.object({
-          tool: z.enum(['douyin-open-cli', 'lark-cli']),
-          args: z.array(z.string()).describe('命令行参数数组，例如 ["auth", "status", "--output", "json"]'),
+          tool: z.enum(['douyin-open-cli', 'lark-cli', 'agently-cli']),
+          args: z.array(z.string()).describe('命令行参数数组，例如 ["message", "+list", "--limit", "10"]'),
           reason: z.string().describe('本次调用的简短中文说明'),
         }),
         execute: async ({ tool: cliTool, args, reason }) => {
@@ -501,7 +717,7 @@ export class AgentHarness {
               toolName: 'run_cli',
               toolArgs: { tool: cliTool, args },
               reason: `${reason}（${check.reason}）`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
@@ -515,6 +731,19 @@ export class AgentHarness {
         parameters: z.object({ path: z.string() }),
         execute: async ({ path }) => {
           return this.memory.readFile(path) ?? `文件 ${path} 不存在`;
+        },
+      }),
+      search_memory: tool({
+        description: '按关键词全文检索 memory/ 目录下所有长期记忆文件（PROFILE.md 与 TOPICS/*.md），解决跨文件隐性记忆召回',
+        parameters: z.object({
+          query: z.string().describe('要检索的关键词或实体名称'),
+          limit: z.number().optional().describe('最多返回条数（默认 5）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const safeLimit = Math.max(1, Math.min(20, Math.floor(limit ?? 5)));
+          const hits = this.memory.searchMemory(query, safeLimit);
+          if (hits.length === 0) return `未在长期记忆中检索到与「${query}」相关的内容`;
+          return JSON.stringify(hits);
         },
       }),
       write_memory: tool({
@@ -538,9 +767,12 @@ export class AgentHarness {
       }),
       list_recent_events: tool({
         description: '查看最近入库的外部信息事件（RSS、GitHub、邮件、短信、快递等）',
-        parameters: z.object({ limit: z.number().int().min(1).max(30).default(10) }),
+        parameters: z.object({
+          limit: z.number().optional().describe('返回条数（1~30，默认 10）'),
+        }),
         execute: async ({ limit }) => {
-          const rows = this.db.getRecentEvents(limit);
+          const safeLimit = Math.max(1, Math.min(30, Math.floor(limit ?? 10)));
+          const rows = this.db.getRecentEvents(safeLimit);
           return rows.map((r) => ({
             id: r.id,
             source: `${r.source_type}:${r.source_id}`,
@@ -580,11 +812,82 @@ export class AgentHarness {
           return `已设定定时器 ${name}，下次唤醒时间：${nextFire}`;
         },
       }),
+      web_search: tool({
+        description: '联网搜索实时信息（返回标题、链接与摘要），可配合 fetch_url 深入阅读网页正文',
+        parameters: z.object({
+          query: z.string().describe('搜索关键词'),
+          limit: z.number().optional().describe('返回条数（默认 6）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const results = await searchWeb(query, limit ?? 6);
+          if (results.length === 0) return `未搜索到与「${query}」相关的公开网页结果`;
+          return JSON.stringify(results);
+        },
+      }),
+      workspace_list: tool({
+        description: '列出隔离工作区（workspace/）内的文件与目录结构',
+        parameters: z.object({
+          subDir: z.string().optional().describe('相对子目录路径（可选，默认根目录）'),
+        }),
+        execute: async ({ subDir }) => {
+          const files = listWorkspaceFiles(getWorkspaceDir(), subDir ?? '');
+          return files.length > 0 ? files.join('\n') : '工作区当前为空';
+        },
+      }),
+      workspace_read: tool({
+        description: '读取隔离工作区（workspace/）内的文件内容',
+        parameters: z.object({
+          path: z.string().describe('工作区内的相对文件路径'),
+        }),
+        execute: async ({ path: relPath }) => {
+          return readWorkspaceFile(getWorkspaceDir(), relPath);
+        },
+      }),
+      workspace_write: tool({
+        description: '在隔离工作区（workspace/）内创建或覆盖写入文件（如脚本、报告、Markdown、CSV、JSON）',
+        parameters: z.object({
+          path: z.string().describe('工作区内的相对文件路径，如 scripts/analyze.py 或 report.md'),
+          content: z.string().describe('文件完整文本内容'),
+        }),
+        execute: async ({ path: relPath, content }) => {
+          const saved = writeWorkspaceFile(getWorkspaceDir(), relPath, content);
+          return `已写入工作区文件 workspace/${saved.path}（${saved.bytes} bytes）`;
+        },
+      }),
+      run_shell: tool({
+        description:
+          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。所有命令均需用户审批卡片确认后执行，执行完毕会自动续跑后续步骤。',
+        parameters: z.object({
+          command: z.string().describe('要在 workspace/ 内执行的命令，如 python3 analyze.py'),
+          reason: z.string().describe('本次执行的目的（展示给用户审批）'),
+        }),
+        execute: async ({ command, reason }) => {
+          const check = classifyShellCommand(command);
+          if (!check.allowed) {
+            return `拒绝执行：${check.reason}`;
+          }
+          const { approvalId } = this.permissions.requireDeferredApproval({
+            runId: ctx.runId,
+            chatId: ctx.chatId,
+            toolName: 'run_shell',
+            toolArgs: { command },
+            reason: `${reason}（${check.reason}）`,
+            contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
+          });
+          ctx.onDeferred(approvalId);
+          return `DEFERRED_FOR_APPROVAL:${approvalId}`;
+        },
+      }),
       fetch_url: tool({
         description: '抓取指定网页的纯文本内容用于深度研读',
-        parameters: z.object({ url: z.string().url() }),
+        parameters: z.object({
+          url: z.string().describe('完整的 http:// 或 https:// 网页链接'),
+        }),
         execute: async ({ url }) => {
-          const res = await fetch(url, {
+          if (!/^https?:\/\//i.test(url.trim())) {
+            return '无效的 URL：必须以 http:// 或 https:// 开头';
+          }
+          const res = await fetch(url.trim(), {
             headers: { 'User-Agent': 'AlwaysOnPersonalAgent/0.1' },
             signal: AbortSignal.timeout(15000),
           });
@@ -615,7 +918,7 @@ export class AgentHarness {
               toolName: 'make_phone_call',
               toolArgs: args,
               reason: `代拨电话给「${args.calleeName}」(${args.phoneNumber})：${args.taskPrompt}`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
@@ -623,27 +926,31 @@ export class AgentHarness {
           return '已触发拨号';
         },
       }),
-      execute_webhook_action: tool({
-        description: '高风险外发工具示例（会触发 Deferred Tool Call 挂起审批流程，等待用户批准后执行）',
+      manage_context: tool({
+        description:
+          '主动整理当前会话上下文摘要：当对话阶段性完成或需要切换重点时，可将关键结论写入会话摘要并自动推进压缩游标（若模型未主动调用，系统会在高水位 Token 时自动后台兜底压缩）。',
         parameters: z.object({
-          targetUrl: z.string().url(),
-          payload: z.record(z.unknown()),
-          reason: z.string(),
+          action: z.enum(['update_summary', 'clear_summary']).describe('更新或清空当前会话摘要'),
+          summary: z.string().optional().describe('action=update_summary 时的新摘要文本（Markdown 列表）'),
         }),
-        execute: async (args) => {
-          if (this.permissions.getMode('execute_webhook_action') === 'defer') {
-            const { approvalId } = this.permissions.requireDeferredApproval({
-              runId: ctx.runId,
-              chatId: ctx.chatId,
-              toolName: 'execute_webhook_action',
-              toolArgs: args,
-              reason: args.reason,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
-            });
-            ctx.onDeferred(approvalId);
-            return `DEFERRED_FOR_APPROVAL:${approvalId}`;
+        execute: async ({ action, summary }) => {
+          const sid = ctx.sessionId || 'main';
+          if (this.compactingSessions.has(sid)) {
+            return `会话 ${sid} 正在后台压缩中，请稍后再试`;
           }
-          return '已执行';
+          if (action === 'clear_summary') {
+            this.db.updateSessionSummaryWithCursor(sid, '', null);
+            return `已清空会话 ${sid} 的上下文摘要并重置游标`;
+          }
+          const next = (summary ?? '').trim().slice(0, 3000);
+          // Align cursor with low-watermark token budget & at least 4 latest verbatim turns
+          // so model-driven compaction and system fallback share the exact same boundary.
+          const turns = this.db.getSessionRecentTurns(sid, 300);
+          const { summarizedUntilAt: prevCursor } = this.db.getSessionContextState(sid);
+          const plan = computeCompactionPlan(turns, 1, this.lowWatermarkTokens, 4);
+          const nextCursor = plan.newCursorAt ?? prevCursor;
+          this.db.updateSessionSummaryWithCursor(sid, next, nextCursor);
+          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，已保留最新 ${plan.retainedTurns.length} 条原文并同步游标）`;
         },
       }),
       get_agent_status: tool({
@@ -701,8 +1008,12 @@ export class AgentHarness {
    */
   async streamWebChat(
     userPrompt: string,
-    emit: (event: string, data: unknown) => void
+    emit: (event: string, data: unknown) => void,
+    sessionId?: string
   ): Promise<void> {
+    if (sessionId && sessionId !== 'main') {
+      this.db.touchSession(sessionId, userPrompt);
+    }
     const enq = this.db.enqueueEvent({
       idempotencyKey: `web-stream:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
       sourceType: 'web_message',
@@ -710,7 +1021,8 @@ export class AgentHarness {
       title: userPrompt.slice(0, 60),
       content: userPrompt,
       sender: 'web_user',
-      rawMeta: { channel: 'feishu' },
+      sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
+      rawMeta: { channel: 'feishu', sessionId },
     });
     const eventId = enq.id!;
     this.db.markEventStatus(eventId, 'processing');
@@ -720,6 +1032,7 @@ export class AgentHarness {
       emit('delta', { text: fallback });
       const outboxId = this.db.enqueueOutbox({
         channel: 'feishu',
+        sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
         urgency: 'immediate',
         title: '🤖 Personal Agent',
         body: fallback,
@@ -730,6 +1043,8 @@ export class AgentHarness {
       return;
     }
 
+    const startedAtMs = Date.now();
+    const effectiveSessionId = sessionId && sessionId !== 'main' ? sessionId : 'main';
     const runId = this.db.startRun(eventId, 'web_stream', this.router.getModelName('smart'));
     let deferredApprovalId: string | null = null;
     let proactivelyNotified = false;
@@ -738,6 +1053,7 @@ export class AgentHarness {
       runId,
       channel: 'feishu',
       chatId: this.defaultChatId,
+      sessionId: effectiveSessionId,
       userPrompt,
       onDeferred: (id) => {
         deferredApprovalId = id;
@@ -748,19 +1064,34 @@ export class AgentHarness {
       },
     });
 
+    const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 300, eventId);
+    const messages = [
+      ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
+      { role: 'user' as const, content: userPrompt },
+    ];
+    const baseSystemParts = [
+      this.buildRuntimePrompt(sessionSummary),
+      this.memory.getCoreContext(),
+      this.skills.getIndexPrompt(),
+    ].filter(Boolean);
+    const contextChars =
+      baseSystemParts.reduce((n, s) => n + s.length, 0) +
+      messages.reduce((n, m) => n + m.content.length, 0);
+
     try {
       const result = streamText({
         model: this.router.getModel('smart'),
         system: [
-          this.memory.getCoreContext(),
-          '',
-          this.skills.getIndexPrompt(),
-          '',
-          this.buildMeterContext(),
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        prompt: userPrompt,
+          ...baseSystemParts,
+          this.buildMeterContext({
+            contextChars,
+            turnCount: recentTurns.length,
+            sessionId: effectiveSessionId,
+            startedAtMs,
+          }),
+        ].join('\n\n'),
+        messages,
         tools,
         maxSteps: 6,
       });
@@ -795,6 +1126,7 @@ export class AgentHarness {
         outboxId = this.db.enqueueOutbox({
           channel: 'feishu',
           chatId: this.defaultChatId,
+          sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
           urgency: 'immediate',
           title: '🤖 Personal Agent',
           body: fullText.trim() || '已完成处理。',
@@ -810,6 +1142,7 @@ export class AgentHarness {
       });
       this.db.markEventStatus(eventId, 'done');
       emit('done', { outboxId, usage });
+      this.maybeScheduleBackgroundCompaction(effectiveSessionId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
@@ -848,6 +1181,8 @@ export class AgentHarness {
       return;
     }
 
+    const startedAtMs = Date.now();
+    const effectiveSessionId = params.event.session_id || 'main';
     const runId = this.db.startRun(
       params.event.id,
       params.event.source_type,
@@ -861,6 +1196,7 @@ export class AgentHarness {
       runId,
       channel,
       chatId: params.chatId,
+      sessionId: effectiveSessionId,
       userPrompt: params.userPrompt,
       onDeferred: (id) => {
         deferredApprovalId = id;
@@ -871,21 +1207,59 @@ export class AgentHarness {
     });
 
     try {
-      const result = await generateText({
-        model: this.router.getModel('smart'),
-        system: [
-          this.memory.getCoreContext(),
-          '',
-          this.skills.getIndexPrompt(),
-          '',
-          this.buildMeterContext(),
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        prompt: params.userPrompt,
-        tools,
-        maxSteps: 6,
-      });
+      const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+      const recentTurns = params.autonomousMode
+        ? []
+        : this.db.getSessionRecentTurns(effectiveSessionId, 300, params.event.id);
+      const messages = [
+        ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
+        { role: 'user' as const, content: params.userPrompt },
+      ];
+      const baseSystemParts = [
+        this.buildRuntimePrompt(sessionSummary),
+        this.memory.getCoreContext(),
+        this.skills.getIndexPrompt(),
+      ].filter(Boolean);
+      const contextChars =
+        baseSystemParts.reduce((n, s) => n + s.length, 0) +
+        messages.reduce((n, m) => n + m.content.length, 0);
+      const systemPrompt = [
+        ...baseSystemParts,
+        this.buildMeterContext({
+          contextChars,
+          turnCount: recentTurns.length,
+          sessionId: effectiveSessionId,
+          startedAtMs,
+        }),
+      ].join('\n\n');
+
+      const primaryModel = this.router.getModelName('smart');
+      let result;
+      try {
+        result = await generateText({
+          model: this.router.getModelByName(primaryModel),
+          system: systemPrompt,
+          messages,
+          tools,
+          maxSteps: 6,
+        });
+      } catch (primaryErr) {
+        const fallbackModel = isTransientUpstreamError(primaryErr)
+          ? this.router.getFallbackModelName(primaryModel)
+          : null;
+        if (!fallbackModel) throw primaryErr;
+        log.warn(
+          `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+        );
+        result = await generateText({
+          model: this.router.getModelByName(fallbackModel),
+          system: systemPrompt,
+          messages,
+          tools,
+          maxSteps: 6,
+        });
+      }
 
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
@@ -930,6 +1304,9 @@ export class AgentHarness {
         });
       }
       this.db.markEventStatus(params.event.id, 'done');
+      if (!params.autonomousMode) {
+        this.maybeScheduleBackgroundCompaction(effectiveSessionId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
@@ -941,6 +1318,105 @@ export class AgentHarness {
         body: `执行过程中出现错误：\`${msg}\``,
         cardMeta: params.replyToMessageId ? { updateMessageId: params.replyToMessageId } : undefined,
       });
+    }
+  }
+
+  /**
+   * Non-blocking Token-Budget High/Low Watermark async compaction.
+   * Only runs in the background when uncompacted session history >= highWatermarkTokens,
+   * preserving Prompt Cache hits during normal turns and adding 0ms to user response latency.
+   */
+  private maybeScheduleBackgroundCompaction(sessionId: string): void {
+    if (!this.router.isConfigured()) return;
+    if (this.compactingSessions.has(sessionId)) return;
+
+    const turns = this.db.getSessionRecentTurns(sessionId, 300);
+    const plan = computeCompactionPlan(
+      turns,
+      this.highWatermarkTokens,
+      this.lowWatermarkTokens,
+      4
+    );
+    if (!plan.shouldCompact || !plan.newCursorAt) return;
+
+    this.compactingSessions.add(sessionId);
+    void this.runBackgroundCompaction(sessionId, plan)
+      .catch((err) => {
+        log.warn('Background context compaction failed', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.compactingSessions.delete(sessionId);
+      });
+  }
+
+  private async runBackgroundCompaction(
+    sessionId: string,
+    plan: CompactionPlan<{ role: 'user' | 'assistant'; content: string; createdAt: string }>
+  ): Promise<void> {
+    if (!plan.newCursorAt || plan.turnsToCompact.length === 0) return;
+
+    const { summary: existingSummary } = this.db.getSessionContextState(sessionId);
+    const fastModel = this.router.getModelName('fast');
+    const runId = this.db.startRun(null, 'context_compact', fastModel);
+
+    const transcript = plan.turnsToCompact
+      .map((t, i) => `[${i + 1}] ${t.role === 'user' ? '用户' : '助理'}: ${t.content.slice(0, 1200)}`)
+      .join('\n\n');
+
+    const prompt = [
+      existingSummary ? `【已有历史摘要】\n${existingSummary}\n` : '',
+      `【待合并压缩的早期对话（共 ${plan.turnsToCompact.length} 条）】\n${transcript}`,
+      '',
+      '请将「已有历史摘要」与「待合并压缩的早期对话」融合为一份简洁、高密度的中文结构化摘要（不超过 800 字）：',
+      '1. 必须精确保留所有硬约束：具体数字、预算、日期、ID/单号、禁止/审批规则、用户偏好；',
+      '2. 保留已完成结论与尚未完结的待办事项；',
+      '3. 去除客套寒暄与重复过程，严禁编造原文未出现的新事实。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      let res;
+      try {
+        res = await generateText({
+          model: this.router.getModelByName(fastModel),
+          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          prompt,
+        });
+      } catch (primaryErr) {
+        const fallback = isTransientUpstreamError(primaryErr)
+          ? this.router.getFallbackModelName(fastModel)
+          : null;
+        if (!fallback) throw primaryErr;
+        res = await generateText({
+          model: this.router.getModelByName(fallback),
+          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          prompt,
+        });
+      }
+
+      const nextSummary = res.text.trim().slice(0, 3000);
+      if (nextSummary) {
+        this.db.updateSessionSummaryWithCursor(sessionId, nextSummary, plan.newCursorAt);
+      }
+      this.db.finishRun(runId, 'completed', {
+        inputTokens: res.usage?.promptTokens ?? 0,
+        outputTokens: res.usage?.completionTokens ?? 0,
+        summary: `Compacted ${plan.turnsToCompact.length} msgs (~${plan.activeTokens} tok) -> cursor ${plan.newCursorAt}`,
+      });
+      log.info('Background context compacted', {
+        sessionId,
+        compactedTurns: plan.turnsToCompact.length,
+        retainedTurns: plan.retainedTurns.length,
+        activeTokensBefore: plan.activeTokens,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.db.finishRun(runId, 'failed', { summary: msg });
+      throw err;
     }
   }
 }

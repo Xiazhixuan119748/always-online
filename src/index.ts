@@ -16,6 +16,7 @@ import type { ChannelAdapter } from './channels/types.js';
 import { HttpIngestServer } from './connectors/push/http-ingest.js';
 import { PullConnectorScheduler } from './connectors/pull/scheduler.js';
 import { McpManager } from './mcp/client.js';
+import { isXhsConnected } from './auth/xhs-login.js';
 import { createLogger } from './utils/logger.js';
 
 const log = createLogger('main');
@@ -32,6 +33,13 @@ async function main() {
   const mcp = new McpManager();
 
   await mcp.connectAll(config.sources.mcpServers);
+  if (isXhsConnected()) {
+    void mcp.connectSingle({
+      name: 'xiaohongshu',
+      command: 'npx',
+      args: ['-y', 'rednote-mcp'],
+    });
+  }
 
   let wakeInbox = () => {};
 
@@ -80,6 +88,8 @@ async function main() {
   const timerDaemon = new TimerDaemon(db, wakeInbox);
   timerDaemon.registerSystemDigests(config.sources);
 
+  const pullScheduler = new PullConnectorScheduler(config, db, wakeInbox);
+
   const httpIngest = new HttpIngestServer(
     {
       host: config.env.INGEST_HOST,
@@ -94,10 +104,10 @@ async function main() {
     wakeInbox,
     wechat,
     router,
-    harness
+    harness,
+    pullScheduler,
+    mcp
   );
-
-  const pullScheduler = new PullConnectorScheduler(config, db, wakeInbox);
 
   // Start all components
   await httpIngest.start();
