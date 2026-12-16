@@ -120,13 +120,14 @@ export function computeCompactionPlan<T extends { content: string; createdAt: st
  */
 export class AgentHarness {
   private readonly compactingSessions = new Set<string>();
+  // Tuned for 256K-context models: trigger async compaction at 48K active tokens, compact down to 16K
   private readonly highWatermarkTokens = Math.max(
-    1000,
-    Number(process.env.CONTEXT_HIGH_WATERMARK_TOKENS || 8000)
+    4000,
+    Number(process.env.CONTEXT_HIGH_WATERMARK_TOKENS || 48000)
   );
   private readonly lowWatermarkTokens = Math.min(
     Math.floor(this.highWatermarkTokens * 0.6),
-    Math.max(500, Number(process.env.CONTEXT_LOW_WATERMARK_TOKENS || 3000))
+    Math.max(1000, Number(process.env.CONTEXT_LOW_WATERMARK_TOKENS || 16000))
   );
 
   constructor(
@@ -942,13 +943,14 @@ export class AgentHarness {
             return `已清空会话 ${sid} 的上下文摘要并重置游标`;
           }
           const next = (summary ?? '').trim().slice(0, 3000);
-          // Advance cursor keeping the latest 4 turns verbatim so system fallback won't re-compact the same messages
-          const turns = this.db.getSessionRecentTurns(sid, 100);
+          // Align cursor with low-watermark token budget & at least 4 latest verbatim turns
+          // so model-driven compaction and system fallback share the exact same boundary.
+          const turns = this.db.getSessionRecentTurns(sid, 300);
           const { summarizedUntilAt: prevCursor } = this.db.getSessionContextState(sid);
-          const nextCursor =
-            turns.length > 4 ? turns[turns.length - 5].createdAt : prevCursor;
+          const plan = computeCompactionPlan(turns, 1, this.lowWatermarkTokens, 4);
+          const nextCursor = plan.newCursorAt ?? prevCursor;
           this.db.updateSessionSummaryWithCursor(sid, next, nextCursor);
-          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，游标已同步）`;
+          return `已更新会话 ${sid} 的自管理摘要（${next.length} 字符，已保留最新 ${plan.retainedTurns.length} 条原文并同步游标）`;
         },
       }),
       get_agent_status: tool({
@@ -1063,7 +1065,7 @@ export class AgentHarness {
     });
 
     const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
-    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 100, eventId);
+    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 300, eventId);
     const messages = [
       ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
       { role: 'user' as const, content: userPrompt },
@@ -1208,7 +1210,7 @@ export class AgentHarness {
       const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
       const recentTurns = params.autonomousMode
         ? []
-        : this.db.getSessionRecentTurns(effectiveSessionId, 100, params.event.id);
+        : this.db.getSessionRecentTurns(effectiveSessionId, 300, params.event.id);
       const messages = [
         ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
         { role: 'user' as const, content: params.userPrompt },
@@ -1328,7 +1330,7 @@ export class AgentHarness {
     if (!this.router.isConfigured()) return;
     if (this.compactingSessions.has(sessionId)) return;
 
-    const turns = this.db.getSessionRecentTurns(sessionId, 100);
+    const turns = this.db.getSessionRecentTurns(sessionId, 300);
     const plan = computeCompactionPlan(
       turns,
       this.highWatermarkTokens,

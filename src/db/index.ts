@@ -705,7 +705,7 @@ export class AgentDatabase {
    */
   getSessionRecentTurns(
     sessionId?: string,
-    limit = 100,
+    limit = 300,
     excludeEventId?: string
   ): Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> {
     const isMain = !sessionId || sessionId === 'main';
