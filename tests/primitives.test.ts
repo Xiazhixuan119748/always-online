@@ -10,6 +10,7 @@ import { PermissionManager } from '../src/core/permissions.js';
 import { TimerDaemon } from '../src/runtime/timer-daemon.js';
 import { OutboxDispatcher, isWithinQuietHours } from '../src/runtime/outbox-dispatcher.js';
 import { computeCompactionPlan, evaluateZeroTokenUrgentFallback } from '../src/core/harness.js';
+import { evaluateAgentMailAutoReplyPolicy } from '../src/tools/agent-mail-reply.js';
 import type { ChannelAdapter, OutboundMessage } from '../src/channels/types.js';
 
 describe('Always-Online 5 Primitives', () => {
@@ -299,5 +300,57 @@ describe('Always-Online 5 Primitives', () => {
     assert.equal(db.resolveApproval(approvalId, 'approved'), true);
     // Once approved from one channel, no pending approval remains for shortcut replay
     assert.equal(db.getLatestPendingApproval(), null);
+  });
+
+  it('10. QQ Agent Mail auto-reply policy: whitelist auto-send, strangers approval, anti-loop skip', () => {
+    const baseEvent = {
+      idempotency_key: 'agent-mail:msg_101',
+      source_type: 'email' as const,
+      source_id: 'lastxx@agent.qq.com',
+      raw_meta: JSON.stringify({ messageId: 'msg_101', dir: 'inbox' }),
+    };
+
+    // 1. Exact whitelist match -> auto
+    const rAuto = evaluateAgentMailAutoReplyPolicy(
+      { ...baseEvent, sender: 'LX <lx-cs@foxmail.com>' },
+      { enabled: true, whitelist: ['lx-cs@foxmail.com', '*@trusted.org'] }
+    );
+    assert.equal(rAuto.mode, 'auto');
+    assert.equal(rAuto.senderEmail, 'lx-cs@foxmail.com');
+
+    // 2. Wildcard domain whitelist -> auto
+    const rWild = evaluateAgentMailAutoReplyPolicy(
+      { ...baseEvent, sender: 'alice@trusted.org' },
+      { enabled: true, whitelist: ['*@trusted.org'] }
+    );
+    assert.equal(rWild.mode, 'auto');
+
+    // 3. Non-whitelist stranger -> HITL approval
+    const rStranger = evaluateAgentMailAutoReplyPolicy(
+      { ...baseEvent, sender: 'stranger@external.com' },
+      { enabled: true, whitelist: ['lx-cs@foxmail.com'] }
+    );
+    assert.equal(rStranger.mode, 'approval');
+
+    // 4. Loop guards: no-reply, own account, @agent.qq.com, sent folder -> skip
+    assert.equal(
+      evaluateAgentMailAutoReplyPolicy({ ...baseEvent, sender: 'no-reply@github.com' }, { enabled: true, whitelist: ['no-reply@github.com'] }).mode,
+      'skip'
+    );
+    assert.equal(
+      evaluateAgentMailAutoReplyPolicy({ ...baseEvent, sender: 'lastxx@agent.qq.com' }, { enabled: true, whitelist: ['lastxx@agent.qq.com'] }).mode,
+      'skip'
+    );
+    assert.equal(
+      evaluateAgentMailAutoReplyPolicy({ ...baseEvent, sender: 'other-bot@agent.qq.com' }, { enabled: true, whitelist: ['*@agent.qq.com'] }).mode,
+      'skip'
+    );
+    assert.equal(
+      evaluateAgentMailAutoReplyPolicy(
+        { ...baseEvent, sender: 'lx-cs@foxmail.com', raw_meta: JSON.stringify({ dir: 'sent' }) },
+        { enabled: true, whitelist: ['lx-cs@foxmail.com'] }
+      ).mode,
+      'skip'
+    );
   });
 });
