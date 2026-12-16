@@ -139,6 +139,10 @@ export class WechatClawBotChannel implements ChannelAdapter {
     return null;
   }
 
+  isConnected(): boolean {
+    return Boolean(this.creds?.botToken || this.loadSavedCreds()?.botToken);
+  }
+
   activateWithCreds(creds: WechatClawBotCreds) {
     this.creds = creds;
     if (!this.running) {

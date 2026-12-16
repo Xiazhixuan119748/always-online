@@ -968,6 +968,15 @@ export class AgentDatabase {
     return row ?? null;
   }
 
+  getLatestPendingApproval(): PendingApprovalRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM pending_approvals WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1`
+      )
+      .get() as PendingApprovalRow | undefined;
+    return row ?? null;
+  }
+
   resolveApproval(id: string, decision: 'approved' | 'rejected'): boolean {
     const now = new Date().toISOString();
     const res = this.db
