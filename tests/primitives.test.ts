@@ -374,5 +374,17 @@ describe('Always-Online 5 Primitives', () => {
 
     const loaded = loadRuntimeSettings(db);
     assert.deepEqual(loaded, saved);
+
+    // Regression: finishRun must coerce NaN token counts to 0 (never bind SQL NULL)
+    const runId = db.startRun(null, 'web_stream', 'test-model');
+    db.finishRun(runId, 'completed', {
+      inputTokens: Number.NaN,
+      outputTokens: Number.NaN,
+      summary: 'nan guard test',
+    });
+    const usage = db.getUsageSummaryToday();
+    assert.equal(usage.runs, 1);
+    assert.equal(usage.inputTokens, 0);
+    assert.equal(usage.outputTokens, 0);
   });
 });
