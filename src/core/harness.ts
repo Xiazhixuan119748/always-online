@@ -41,12 +41,94 @@ const TriageSchema = z.object({
     .describe('If needsAutonomousAction is true, briefly describe what the agent should do'),
 });
 
+export function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 2.2));
+}
+
+export interface CompactionPlan<T extends { content: string; createdAt: string }> {
+  shouldCompact: boolean;
+  activeTokens: number;
+  turnsToCompact: T[];
+  retainedTurns: T[];
+  newCursorAt: string | null;
+}
+
 /**
- * Transparent single-threaded Master Run Loop (Anthropic "write your own harness" philosophy).
+ * Token-budget High/Low Watermark compaction planner:
+ * - Only triggers when uncompacted active history reaches `highWatermarkTokens`.
+ * - Compacts the oldest batch down to `lowWatermarkTokens` (always retaining at least `minRetainTurns`),
+ *   keeping `sessions.summary` frozen between watermarks to preserve Prompt Cache hits.
+ */
+export function computeCompactionPlan<T extends { content: string; createdAt: string }>(
+  turns: T[],
+  highWatermarkTokens = 8000,
+  lowWatermarkTokens = 3000,
+  minRetainTurns = 4
+): CompactionPlan<T> {
+  const activeTokens = turns.reduce((sum, t) => sum + estimateTokens(t.content), 0);
+  if (activeTokens < highWatermarkTokens || turns.length <= minRetainTurns) {
+    return {
+      shouldCompact: false,
+      activeTokens,
+      turnsToCompact: [],
+      retainedTurns: turns,
+      newCursorAt: null,
+    };
+  }
+
+  let retainedTokens = 0;
+  let splitIdx = turns.length;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const retainedCount = turns.length - i;
+    const tok = estimateTokens(turns[i].content);
+    if (retainedCount > minRetainTurns && retainedTokens + tok > lowWatermarkTokens) {
+      break;
+    }
+    retainedTokens += tok;
+    splitIdx = i;
+  }
+
+  // Ensure we compact at least 2 oldest messages when high watermark is breached
+  if (splitIdx < 2 && turns.length >= minRetainTurns + 2) {
+    splitIdx = turns.length - minRetainTurns;
+  }
+  if (splitIdx <= 0) {
+    return {
+      shouldCompact: false,
+      activeTokens,
+      turnsToCompact: [],
+      retainedTurns: turns,
+      newCursorAt: null,
+    };
+  }
+
+  const turnsToCompact = turns.slice(0, splitIdx);
+  const retainedTurns = turns.slice(splitIdx);
+  return {
+    shouldCompact: true,
+    activeTokens,
+    turnsToCompact,
+    retainedTurns,
+    newCursorAt: turnsToCompact[turnsToCompact.length - 1].createdAt,
+  };
+}
+
+/**
+ * Transparent single-threaded Master Run Loop.
  * Wakes up for a discrete event, executes with Memory + Skills + Tools + Permissions,
  * writes results to Outbox / Memory / Timers, then goes back to sleep.
  */
 export class AgentHarness {
+  private readonly compactingSessions = new Set<string>();
+  private readonly highWatermarkTokens = Math.max(
+    1000,
+    Number(process.env.CONTEXT_HIGH_WATERMARK_TOKENS || 8000)
+  );
+  private readonly lowWatermarkTokens = Math.min(
+    Math.floor(this.highWatermarkTokens * 0.6),
+    Math.max(500, Number(process.env.CONTEXT_LOW_WATERMARK_TOKENS || 3000))
+  );
+
   constructor(
     private readonly db: AgentDatabase,
     private readonly router: ModelRouter,
@@ -563,14 +645,14 @@ export class AgentHarness {
     const usage = this.db.getUsageSummaryToday();
     const fb = this.db.getFeedbackStats();
     const estCostUsd = (usage.inputTokens * 3 + usage.outputTokens * 15) / 1_000_000;
-    const estCtxTokens = opts?.contextChars ? Math.ceil(opts.contextChars / 3) : 0;
+    const estCtxTokens = opts?.contextChars ? Math.ceil(opts.contextChars / 2.2) : 0;
     const elapsedMs = opts?.startedAtMs ? Math.max(0, Date.now() - opts.startedAtMs) : 0;
 
     return [
       `## 实时计量器（Meter）`,
-      `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（已载入 ${opts.turnCount} 条历史）` : ''}`,
+      `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（游标后未压缩 ${opts.turnCount} 条消息）` : ''}`,
       `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
-      `- 上下文估算：~${estCtxTokens} tokens（${opts?.contextChars ?? 0} chars）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
+      `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${this.lowWatermarkTokens} / ${this.highWatermarkTokens} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
       `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
       fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
     ]
@@ -973,7 +1055,7 @@ export class AgentHarness {
     });
 
     const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
-    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 12, eventId);
+    const recentTurns = this.db.getSessionRecentTurns(effectiveSessionId, 100, eventId);
     const messages = [
       ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
       { role: 'user' as const, content: userPrompt },
@@ -1050,6 +1132,7 @@ export class AgentHarness {
       });
       this.db.markEventStatus(eventId, 'done');
       emit('done', { outboxId, usage });
+      this.maybeScheduleBackgroundCompaction(effectiveSessionId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
@@ -1115,17 +1198,26 @@ export class AgentHarness {
 
     try {
       const sessionSummary = this.db.getSessionSummary(effectiveSessionId);
+      const recentTurns = params.autonomousMode
+        ? []
+        : this.db.getSessionRecentTurns(effectiveSessionId, 100, params.event.id);
+      const messages = [
+        ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
+        { role: 'user' as const, content: params.userPrompt },
+      ];
       const baseSystemParts = [
         this.buildRuntimePrompt(sessionSummary),
         this.memory.getCoreContext(),
         this.skills.getIndexPrompt(),
       ].filter(Boolean);
       const contextChars =
-        baseSystemParts.reduce((n, s) => n + s.length, 0) + params.userPrompt.length;
+        baseSystemParts.reduce((n, s) => n + s.length, 0) +
+        messages.reduce((n, m) => n + m.content.length, 0);
       const systemPrompt = [
         ...baseSystemParts,
         this.buildMeterContext({
           contextChars,
+          turnCount: recentTurns.length,
           sessionId: effectiveSessionId,
           startedAtMs,
         }),
@@ -1137,7 +1229,7 @@ export class AgentHarness {
         result = await generateText({
           model: this.router.getModelByName(primaryModel),
           system: systemPrompt,
-          prompt: params.userPrompt,
+          messages,
           tools,
           maxSteps: 6,
         });
@@ -1153,7 +1245,7 @@ export class AgentHarness {
         result = await generateText({
           model: this.router.getModelByName(fallbackModel),
           system: systemPrompt,
-          prompt: params.userPrompt,
+          messages,
           tools,
           maxSteps: 6,
         });
@@ -1202,6 +1294,9 @@ export class AgentHarness {
         });
       }
       this.db.markEventStatus(params.event.id, 'done');
+      if (!params.autonomousMode) {
+        this.maybeScheduleBackgroundCompaction(effectiveSessionId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
@@ -1213,6 +1308,105 @@ export class AgentHarness {
         body: `执行过程中出现错误：\`${msg}\``,
         cardMeta: params.replyToMessageId ? { updateMessageId: params.replyToMessageId } : undefined,
       });
+    }
+  }
+
+  /**
+   * Non-blocking Token-Budget High/Low Watermark async compaction.
+   * Only runs in the background when uncompacted session history >= highWatermarkTokens,
+   * preserving Prompt Cache hits during normal turns and adding 0ms to user response latency.
+   */
+  private maybeScheduleBackgroundCompaction(sessionId: string): void {
+    if (!this.router.isConfigured()) return;
+    if (this.compactingSessions.has(sessionId)) return;
+
+    const turns = this.db.getSessionRecentTurns(sessionId, 100);
+    const plan = computeCompactionPlan(
+      turns,
+      this.highWatermarkTokens,
+      this.lowWatermarkTokens,
+      4
+    );
+    if (!plan.shouldCompact || !plan.newCursorAt) return;
+
+    this.compactingSessions.add(sessionId);
+    void this.runBackgroundCompaction(sessionId, plan)
+      .catch((err) => {
+        log.warn('Background context compaction failed', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.compactingSessions.delete(sessionId);
+      });
+  }
+
+  private async runBackgroundCompaction(
+    sessionId: string,
+    plan: CompactionPlan<{ role: 'user' | 'assistant'; content: string; createdAt: string }>
+  ): Promise<void> {
+    if (!plan.newCursorAt || plan.turnsToCompact.length === 0) return;
+
+    const { summary: existingSummary } = this.db.getSessionContextState(sessionId);
+    const fastModel = this.router.getModelName('fast');
+    const runId = this.db.startRun(null, 'context_compact', fastModel);
+
+    const transcript = plan.turnsToCompact
+      .map((t, i) => `[${i + 1}] ${t.role === 'user' ? '用户' : '助理'}: ${t.content.slice(0, 1200)}`)
+      .join('\n\n');
+
+    const prompt = [
+      existingSummary ? `【已有历史摘要】\n${existingSummary}\n` : '',
+      `【待合并压缩的早期对话（共 ${plan.turnsToCompact.length} 条）】\n${transcript}`,
+      '',
+      '请将「已有历史摘要」与「待合并压缩的早期对话」融合为一份简洁、高密度的中文结构化摘要（不超过 800 字）：',
+      '1. 必须精确保留所有硬约束：具体数字、预算、日期、ID/单号、禁止/审批规则、用户偏好；',
+      '2. 保留已完成结论与尚未完结的待办事项；',
+      '3. 去除客套寒暄与重复过程，严禁编造原文未出现的新事实。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      let res;
+      try {
+        res = await generateText({
+          model: this.router.getModelByName(fastModel),
+          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          prompt,
+        });
+      } catch (primaryErr) {
+        const fallback = isTransientUpstreamError(primaryErr)
+          ? this.router.getFallbackModelName(fastModel)
+          : null;
+        if (!fallback) throw primaryErr;
+        res = await generateText({
+          model: this.router.getModelByName(fallback),
+          system: '你是精准的对话上下文压缩器，只提取真实事实与硬约束，严禁幻觉。',
+          prompt,
+        });
+      }
+
+      const nextSummary = res.text.trim().slice(0, 3000);
+      if (nextSummary) {
+        this.db.updateSessionSummaryWithCursor(sessionId, nextSummary, plan.newCursorAt);
+      }
+      this.db.finishRun(runId, 'completed', {
+        inputTokens: res.usage?.promptTokens ?? 0,
+        outputTokens: res.usage?.completionTokens ?? 0,
+        summary: `Compacted ${plan.turnsToCompact.length} msgs (~${plan.activeTokens} tok) -> cursor ${plan.newCursorAt}`,
+      });
+      log.info('Background context compacted', {
+        sessionId,
+        compactedTurns: plan.turnsToCompact.length,
+        retainedTurns: plan.retainedTurns.length,
+        activeTokensBefore: plan.activeTokens,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.db.finishRun(runId, 'failed', { summary: msg });
+      throw err;
     }
   }
 }

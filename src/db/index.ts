@@ -255,6 +255,7 @@ export class AgentDatabase {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         summary TEXT,
+        summarized_until_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -274,6 +275,11 @@ export class AgentDatabase {
     }
     try {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN summary TEXT;`);
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN summarized_until_at TEXT;`);
     } catch {
       // column already exists
     }
@@ -643,11 +649,18 @@ export class AgentDatabase {
   }
 
   getSessionSummary(id: string): string {
+    return this.getSessionContextState(id).summary;
+  }
+
+  getSessionContextState(id: string): { summary: string; summarizedUntilAt: string | null } {
     const key = id || 'main';
     const row = this.db
-      .prepare(`SELECT summary FROM sessions WHERE id = ?`)
-      .get(key) as { summary: string | null } | undefined;
-    return row?.summary ?? '';
+      .prepare(`SELECT summary, summarized_until_at FROM sessions WHERE id = ?`)
+      .get(key) as { summary: string | null; summarized_until_at: string | null } | undefined;
+    return {
+      summary: row?.summary ?? '',
+      summarizedUntilAt: row?.summarized_until_at ?? null,
+    };
   }
 
   updateSessionSummary(id: string, summary: string) {
@@ -666,48 +679,108 @@ export class AgentDatabase {
     }
   }
 
+  updateSessionSummaryWithCursor(id: string, summary: string, summarizedUntilAt: string | null) {
+    const key = id || 'main';
+    const now = new Date().toISOString();
+    const existing = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(key);
+    if (!existing) {
+      const title = key === 'main' ? '主对话' : '新对话';
+      this.db
+        .prepare(
+          `INSERT INTO sessions (id, title, summary, summarized_until_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(key, title, summary, summarizedUntilAt, now, now);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE sessions SET summary = ?, summarized_until_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(summary, summarizedUntilAt, now, key);
+    }
+  }
+
+  /**
+   * Fetch all uncompacted turns after `sessions.summarized_until_at` cursor (up to a high safety cap).
+   * Prevents silent message drop before token-budget high-watermark compaction runs.
+   */
   getSessionRecentTurns(
     sessionId?: string,
-    limit = 12,
+    limit = 100,
     excludeEventId?: string
   ): Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> {
     const isMain = !sessionId || sessionId === 'main';
+    const { summarizedUntilAt } = this.getSessionContextState(sessionId || 'main');
+
     const userRows = (
       isMain
-        ? this.db
-            .prepare(
-              `SELECT id, content, created_at FROM event_inbox
-               WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
-                 AND session_id IS NULL
-               ORDER BY created_at DESC LIMIT ?`
-            )
-            .all(limit)
-        : this.db
-            .prepare(
-              `SELECT id, content, created_at FROM event_inbox
-               WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
-                 AND session_id = ?
-               ORDER BY created_at DESC LIMIT ?`
-            )
-            .all(sessionId, limit)
+        ? summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id IS NULL AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id IS NULL
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(limit)
+        : summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id = ? AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT id, content, created_at FROM event_inbox
+                 WHERE source_type IN ('web_message', 'feishu_message', 'wechat_message', 'telegram_message')
+                   AND session_id = ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, limit)
     ) as Array<{ id: string; content: string; created_at: string }>;
 
     const assistantRows = (
       isMain
-        ? this.db
-            .prepare(
-              `SELECT title, body, created_at FROM outbox
-               WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%'
-               ORDER BY created_at DESC LIMIT ?`
-            )
-            .all(limit)
-        : this.db
-            .prepare(
-              `SELECT title, body, created_at FROM outbox
-               WHERE session_id = ? AND title NOT LIKE '%Watchdog%'
-               ORDER BY created_at DESC LIMIT ?`
-            )
-            .all(sessionId, limit)
+        ? summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%'
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(limit)
+        : summarizedUntilAt
+          ? this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, summarizedUntilAt, limit)
+          : this.db
+              .prepare(
+                `SELECT title, body, created_at FROM outbox
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%'
+                 ORDER BY created_at DESC LIMIT ?`
+              )
+              .all(sessionId, limit)
     ) as Array<{ title: string; body: string; created_at: string }>;
 
     const turns: Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> = [
