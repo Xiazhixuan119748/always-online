@@ -13,6 +13,15 @@ import {
   executeAllowedCli,
   type AllowedCliTool,
 } from '../tools/safe-cli.js';
+import {
+  classifyShellCommand,
+  executeWorkspaceShell,
+  getWorkspaceDir,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  searchWeb,
+  writeWorkspaceFile,
+} from '../tools/workspace-tools.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('harness');
@@ -312,7 +321,7 @@ export class AgentHarness {
     if (approvalMatch) {
       const decision = approvalMatch[1].toLowerCase() === 'approve' ? 'approved' : 'rejected';
       const approvalId = approvalMatch[2];
-      await this.processApprovalDecision(approvalId, decision, chatId, channel);
+      await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
       this.db.markEventStatus(event.id, 'done');
       return;
     }
@@ -335,7 +344,7 @@ export class AgentHarness {
     const channel = (meta.channel as string | undefined) || 'feishu';
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
 
-    await this.processApprovalDecision(approvalId, decision, chatId, channel);
+    await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
     this.db.markEventStatus(event.id, 'done');
   }
 
@@ -343,7 +352,8 @@ export class AgentHarness {
     approvalId: string,
     decision: 'approved' | 'rejected',
     chatId?: string,
-    channel = 'feishu'
+    channel = 'feishu',
+    triggerEvent?: InboxEvent
   ) {
     const row = this.db.getApproval(approvalId);
     if (!row) {
@@ -417,21 +427,96 @@ export class AgentHarness {
     if (row.tool_name === 'run_cli') {
       try {
         const args = JSON.parse(row.tool_args) as { tool: AllowedCliTool; args: string[] };
+        const snapshot = row.context_snapshot
+          ? (JSON.parse(row.context_snapshot) as { userPrompt?: string; sessionId?: string })
+          : {};
         const res = await executeAllowedCli(args.tool, args.args);
+        const rawOut = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
+          sessionId: snapshot.sessionId,
           urgency: 'immediate',
           title: `✅ 已执行 CLI：${args.tool} ${args.args.join(' ')}`,
-          body: res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`,
+          body: rawOut,
         });
+
+        // Resume the agent loop so multi-step tasks continue after approval instead of stopping halfway
+        if (this.router.isConfigured() && snapshot.userPrompt && triggerEvent) {
+          await this.runInteractiveLoop({
+            event: { ...triggerEvent, session_id: snapshot.sessionId ?? triggerEvent.session_id },
+            channel,
+            chatId: row.chat_id ?? chatId,
+            userPrompt: [
+              `【审批后继续执行】`,
+              `用户原始请求：${snapshot.userPrompt}`,
+              `刚刚已批准并执行命令：\`${args.tool} ${args.args.join(' ')}\`（exitCode=${res.exitCode}）`,
+              `命令输出：\n${rawOut.slice(0, 3500)}`,
+              '',
+              '请根据用户原始请求判断：如果任务还差后续步骤（例如刚才只是查参数/准备步骤，还没真正完成创建/发送），请立刻继续调用工具把事情做完；如果已经完成，请用简洁中文向用户汇报最终结果（包含链接或关键信息）。',
+            ].join('\n'),
+            urgency: 'immediate',
+            replyTitle: '🤖 Personal Agent',
+          });
+        }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         this.db.enqueueOutbox({
           channel,
           chatId: row.chat_id ?? chatId,
           urgency: 'immediate',
           title: `❌ CLI 执行失败`,
-          body: err instanceof Error ? err.message : String(err),
+          body: msg,
+        });
+      }
+      return;
+    }
+
+    if (row.tool_name === 'run_shell') {
+      try {
+        const args = JSON.parse(row.tool_args) as { command: string };
+        const snapshot = row.context_snapshot
+          ? (JSON.parse(row.context_snapshot) as { userPrompt?: string; sessionId?: string })
+          : {};
+        const wsDir = getWorkspaceDir();
+        const res = await executeWorkspaceShell(wsDir, args.command);
+        const rawOut = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+
+        this.db.enqueueOutbox({
+          channel,
+          chatId: row.chat_id ?? chatId,
+          sessionId: snapshot.sessionId,
+          urgency: 'immediate',
+          title: `✅ 已在工作区执行 Shell`,
+          body: `命令：\`${args.command}\`\n\n\`\`\`\n${rawOut.slice(0, 3500)}\n\`\`\``,
+        });
+
+        if (this.router.isConfigured() && snapshot.userPrompt && triggerEvent) {
+          await this.runInteractiveLoop({
+            event: { ...triggerEvent, session_id: snapshot.sessionId ?? triggerEvent.session_id },
+            channel,
+            chatId: row.chat_id ?? chatId,
+            userPrompt: [
+              `【审批后继续执行】`,
+              `用户原始请求：${snapshot.userPrompt}`,
+              `刚刚已在隔离工作区执行 Shell 命令：\`${args.command}\`（exitCode=${res.exitCode}）`,
+              `输出：\n${rawOut.slice(0, 3500)}`,
+              '',
+              '请根据用户原始请求判断：若还需继续写文件、修正脚本或执行下一步，请继续调用工具；若已完成请用简洁中文汇报最终结果。',
+            ].join('\n'),
+            urgency: 'immediate',
+            replyTitle: '🤖 Personal Agent',
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.db.enqueueOutbox({
+          channel,
+          chatId: row.chat_id ?? chatId,
+          urgency: 'immediate',
+          title: `❌ Shell 执行失败`,
+          body: msg,
         });
       }
       return;
@@ -454,8 +539,9 @@ export class AgentHarness {
     return [
       '## 运行环境（Always-Online 5-Primitives Runtime）',
       '你是常驻在用户本机的 7×24 个人助理。你拥有以下原语与能力，自行决定何时组合使用：',
-      '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
-      '- **自管理上下文与记忆（`manage_context` / `read_memory` / `write_memory`）**：可随时主动整理当前会话摘要，或把长期偏好、待办、事实沉淀到 `memory/`。',
+      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）会自动挂起审批卡片，审批通过后在脱敏环境中执行并续跑。',
+      '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令与 `--help` 自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
+      '- **自管理上下文与记忆（`manage_context` / `read_memory` / `search_memory` / `write_memory`）**：可随时整理当前会话摘要，或检索/沉淀长期偏好、待办与事实到 `memory/`。',
       '- **按需技能与主动调度（`load_skill` / `set_timer` / `notify_user`）**：按需加载 `skills/` 规范，按需设定未来定时唤醒或主动推送。',
       '- **高风险审批边界**：涉及外呼电话（`make_phone_call`）或 CLI 写操作时系统会自动挂起等用户确认，无需反复追问。',
       sessionSummary ? `\n## 当前会话自管理摘要\n${sessionSummary}` : '',
@@ -548,7 +634,7 @@ export class AgentHarness {
               toolName: 'run_cli',
               toolArgs: { tool: cliTool, args },
               reason: `${reason}（${check.reason}）`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
@@ -562,6 +648,19 @@ export class AgentHarness {
         parameters: z.object({ path: z.string() }),
         execute: async ({ path }) => {
           return this.memory.readFile(path) ?? `文件 ${path} 不存在`;
+        },
+      }),
+      search_memory: tool({
+        description: '按关键词全文检索 memory/ 目录下所有长期记忆文件（PROFILE.md 与 TOPICS/*.md），解决跨文件隐性记忆召回',
+        parameters: z.object({
+          query: z.string().describe('要检索的关键词或实体名称'),
+          limit: z.number().optional().describe('最多返回条数（默认 5）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const safeLimit = Math.max(1, Math.min(20, Math.floor(limit ?? 5)));
+          const hits = this.memory.searchMemory(query, safeLimit);
+          if (hits.length === 0) return `未在长期记忆中检索到与「${query}」相关的内容`;
+          return JSON.stringify(hits);
         },
       }),
       write_memory: tool({
@@ -630,6 +729,72 @@ export class AgentHarness {
           return `已设定定时器 ${name}，下次唤醒时间：${nextFire}`;
         },
       }),
+      web_search: tool({
+        description: '联网搜索实时信息（返回标题、链接与摘要），可配合 fetch_url 深入阅读网页正文',
+        parameters: z.object({
+          query: z.string().describe('搜索关键词'),
+          limit: z.number().optional().describe('返回条数（默认 6）'),
+        }),
+        execute: async ({ query, limit }) => {
+          const results = await searchWeb(query, limit ?? 6);
+          if (results.length === 0) return `未搜索到与「${query}」相关的公开网页结果`;
+          return JSON.stringify(results);
+        },
+      }),
+      workspace_list: tool({
+        description: '列出隔离工作区（workspace/）内的文件与目录结构',
+        parameters: z.object({
+          subDir: z.string().optional().describe('相对子目录路径（可选，默认根目录）'),
+        }),
+        execute: async ({ subDir }) => {
+          const files = listWorkspaceFiles(getWorkspaceDir(), subDir ?? '');
+          return files.length > 0 ? files.join('\n') : '工作区当前为空';
+        },
+      }),
+      workspace_read: tool({
+        description: '读取隔离工作区（workspace/）内的文件内容',
+        parameters: z.object({
+          path: z.string().describe('工作区内的相对文件路径'),
+        }),
+        execute: async ({ path: relPath }) => {
+          return readWorkspaceFile(getWorkspaceDir(), relPath);
+        },
+      }),
+      workspace_write: tool({
+        description: '在隔离工作区（workspace/）内创建或覆盖写入文件（如脚本、报告、Markdown、CSV、JSON）',
+        parameters: z.object({
+          path: z.string().describe('工作区内的相对文件路径，如 scripts/analyze.py 或 report.md'),
+          content: z.string().describe('文件完整文本内容'),
+        }),
+        execute: async ({ path: relPath, content }) => {
+          const saved = writeWorkspaceFile(getWorkspaceDir(), relPath, content);
+          return `已写入工作区文件 workspace/${saved.path}（${saved.bytes} bytes）`;
+        },
+      }),
+      run_shell: tool({
+        description:
+          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。所有命令均需用户审批卡片确认后执行，执行完毕会自动续跑后续步骤。',
+        parameters: z.object({
+          command: z.string().describe('要在 workspace/ 内执行的命令，如 python3 analyze.py'),
+          reason: z.string().describe('本次执行的目的（展示给用户审批）'),
+        }),
+        execute: async ({ command, reason }) => {
+          const check = classifyShellCommand(command);
+          if (!check.allowed) {
+            return `拒绝执行：${check.reason}`;
+          }
+          const { approvalId } = this.permissions.requireDeferredApproval({
+            runId: ctx.runId,
+            chatId: ctx.chatId,
+            toolName: 'run_shell',
+            toolArgs: { command },
+            reason: `${reason}（${check.reason}）`,
+            contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
+          });
+          ctx.onDeferred(approvalId);
+          return `DEFERRED_FOR_APPROVAL:${approvalId}`;
+        },
+      }),
       fetch_url: tool({
         description: '抓取指定网页的纯文本内容用于深度研读',
         parameters: z.object({
@@ -670,7 +835,7 @@ export class AgentHarness {
               toolName: 'make_phone_call',
               toolArgs: args,
               reason: `代拨电话给「${args.calleeName}」(${args.phoneNumber})：${args.taskPrompt}`,
-              contextSnapshot: { userPrompt: ctx.userPrompt },
+              contextSnapshot: { userPrompt: ctx.userPrompt, sessionId: ctx.sessionId },
             });
             ctx.onDeferred(approvalId);
             return `DEFERRED_FOR_APPROVAL:${approvalId}`;
