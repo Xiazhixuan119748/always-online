@@ -273,4 +273,31 @@ describe('Always-Online 5 Primitives', () => {
     assert.equal(dlqRows.length, 1);
     assert.equal(dlqRows[0].status, 'dead_letter');
   });
+
+  it('9. Multi-channel approval broadcast & latest pending shortcut lookup', () => {
+    db = new AgentDatabase(':memory:');
+    const perms = new PermissionManager(db, ['make_phone_call'], () => ['feishu', 'wechat']);
+
+    const { approvalId, notifiedChannels } = perms.requireDeferredApproval({
+      runId: 'run-bc-1',
+      toolName: 'make_phone_call',
+      toolArgs: { phone: '13800138000' },
+      reason: '代拨预约电话',
+      contextSnapshot: { userPrompt: '帮我订位' },
+    });
+
+    assert.deepEqual(notifiedChannels, ['feishu', 'wechat']);
+    const pendingOutbox = db.getPendingOutbox('immediate');
+    assert.equal(pendingOutbox.length, 2);
+    assert.deepEqual(
+      pendingOutbox.map((o) => o.channel).sort(),
+      ['feishu', 'wechat']
+    );
+
+    const latest = db.getLatestPendingApproval();
+    assert.equal(latest?.id, approvalId);
+    assert.equal(db.resolveApproval(approvalId, 'approved'), true);
+    // Once approved from one channel, no pending approval remains for shortcut replay
+    assert.equal(db.getLatestPendingApproval(), null);
+  });
 });

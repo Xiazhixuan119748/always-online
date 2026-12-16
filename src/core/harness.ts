@@ -508,6 +508,24 @@ export class AgentHarness {
       return;
     }
 
+    // Mobile shortcut: bare "approve"/"同意"/"批准" or "reject"/"拒绝" resolves the latest pending approval
+    const shortcutApprove = /^(?:approve|同意|批准|通过)$/i.test(text);
+    const shortcutReject = /^(?:reject|拒绝|不同意)$/i.test(text);
+    if (shortcutApprove || shortcutReject) {
+      const latest = this.db.getLatestPendingApproval();
+      if (latest) {
+        await this.processApprovalDecision(
+          latest.id,
+          shortcutApprove ? 'approved' : 'rejected',
+          chatId,
+          channel,
+          event
+        );
+        this.db.markEventStatus(event.id, 'done');
+        return;
+      }
+    }
+
     await this.runInteractiveLoop({
       event,
       channel,

@@ -3,13 +3,15 @@ import type { AgentDatabase } from '../db/index.js';
 export type PermissionMode = 'auto' | 'defer';
 
 /**
- * Anthropic Always-On Permissions Primitive:
+ * Always-Online Permissions Primitive:
  * - Low-risk read/memory/timer tools run in `auto` mode.
  * - High-stakes external mutation tools run in `defer` mode (Deferred Tool Calls):
- *   suspend execution, persist approval request, notify user via Outbox, and sleep.
+ *   suspend execution, persist approval request, broadcast to all connected channels
+ *   (Feishu / WeChat / Telegram), and sleep until user approves.
  */
 export class PermissionManager {
   private readonly deferredTools: Set<string>;
+  private channelResolver?: () => string[];
 
   constructor(
     private readonly db: AgentDatabase,
@@ -17,9 +19,32 @@ export class PermissionManager {
       'make_phone_call',
       'send_external_email',
       'execute_webhook_action',
-    ]
+    ],
+    channelResolver?: () => string[]
   ) {
     this.deferredTools = new Set(deferredToolNames);
+    this.channelResolver = channelResolver;
+  }
+
+  setChannelResolver(resolver: () => string[]) {
+    this.channelResolver = resolver;
+  }
+
+  private resolveTargetChannels(): string[] {
+    if (this.channelResolver) {
+      const active = this.channelResolver().filter(Boolean);
+      if (active.length > 0) return Array.from(new Set(active));
+    }
+    // Fallback auto-detection from persisted connector_configs + env
+    const detected: string[] = [];
+    if (process.env.FEISHU_APP_ID && process.env.FEISHU_APP_SECRET) {
+      detected.push('feishu');
+    }
+    const configs = this.db.listConnectorConfigs();
+    if (configs.some((c) => c.id === 'wechat')) {
+      detected.push('wechat');
+    }
+    return detected.length > 0 ? detected : ['feishu'];
   }
 
   getMode(toolName: string): PermissionMode {
@@ -33,24 +58,31 @@ export class PermissionManager {
     toolArgs: unknown;
     reason: string;
     contextSnapshot: unknown;
-  }): { approvalId: string } {
+  }): { approvalId: string; notifiedChannels: string[] } {
     const approvalId = this.db.createApproval(params);
-    this.db.enqueueOutbox({
-      chatId: params.chatId,
-      urgency: 'immediate',
-      title: `需要审批：${params.toolName}`,
-      body: [
-        `**操作**：\`${params.toolName}\``,
-        `**原因**：${params.reason}`,
-        `**参数**：\n\`\`\`json\n${JSON.stringify(params.toolArgs, null, 2)}\n\`\`\``,
-        `\n审批 ID：\`${approvalId}\`（请在卡片点击批准/拒绝，或回复 \`approve ${approvalId}\` / \`reject ${approvalId}\`）`,
-      ].join('\n'),
-      cardMeta: {
-        kind: 'approval',
-        approvalId,
-        toolName: params.toolName,
-      },
-    });
-    return { approvalId };
+    const channels = this.resolveTargetChannels();
+    const body = [
+      `**操作**：\`${params.toolName}\``,
+      `**原因**：${params.reason}`,
+      `**参数**：\n\`\`\`json\n${JSON.stringify(params.toolArgs, null, 2)}\n\`\`\``,
+      `\n审批 ID：\`${approvalId}\``,
+      `👉 快捷授权：直接回复 \`approve\`（或「同意」/「批准」）即可批准本条操作，回复 \`reject\`（或「拒绝」）拒绝；也可指定 ID（\`approve ${approvalId}\`）。`,
+    ].join('\n');
+
+    for (const channel of channels) {
+      this.db.enqueueOutbox({
+        channel,
+        chatId: channel === 'feishu' ? params.chatId : undefined,
+        urgency: 'immediate',
+        title: `需要审批：${params.toolName}`,
+        body,
+        cardMeta: {
+          kind: 'approval',
+          approvalId,
+          toolName: params.toolName,
+        },
+      });
+    }
+    return { approvalId, notifiedChannels: channels };
   }
 }
