@@ -33,6 +33,7 @@ import {
 import { loadRuntimeSettings } from './settings.js';
 import { createLogger } from '../utils/logger.js';
 import { cleanSessionTitle } from '../utils/relatedness.js';
+import { classifyModelError, type ModelErrorInfo } from './model-health.js';
 
 const log = createLogger('harness');
 
@@ -234,6 +235,57 @@ export class AgentHarness {
     return { sessionId, created };
   }
 
+  /** Which channel an inbound event came from (replies go back there). Web messages are in-app only. */
+  private channelOfEvent(event: InboxEvent, meta: Record<string, unknown>): string {
+    if (event.source_type === 'web_message' || event.source_id === 'web-dashboard') return 'web';
+    if (typeof meta.channel === 'string' && meta.channel) return meta.channel;
+    if (event.source_type === 'telegram_message') return 'telegram';
+    if (event.source_type === 'wechat_message') return 'wechat';
+    return 'feishu';
+  }
+
+  /**
+   * A model outage is worth telling the user about on EVERY live channel — once per outage, not once per
+   * failed event (25 RSS items failing at once must not send 25 alerts). Errors that aren't the model's
+   * fault (a tool timing out, a bug) return kind 'other' and are never broadcast.
+   */
+  private reportModelFailure(err: unknown, model: string): { info: ModelErrorInfo; alerted: boolean } {
+    const info = classifyModelError(err);
+    if (info.kind === 'other') return { info, alerted: false };
+
+    this.db.openIncident(`incident:model:${model}`, info.kind);
+    const gate = this.db.throttleAlert(`model:${model}:${info.kind}`, info.cooldownMs);
+    if (!gate.send) return { info, alerted: false };
+
+    const cooldownH = Math.round(info.cooldownMs / 3_600_000);
+    const raw = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+    this.db.enqueueOutbox({
+      urgency: 'immediate',
+      title: `🔴 模型不可用：${model}`,
+      body: [
+        `**原因**：${info.label}`,
+        `**影响**：依赖该模型的对话、简报和主动处理都会失败（失败的事件会自动重试）`,
+        `**建议**：${info.hint}`,
+        `\n原始错误：\`${raw}\``,
+        `> 同类错误 ${cooldownH} 小时内不再重复提醒，恢复后会通知你。${
+          gate.suppressedSinceLast ? `（上次提醒后又发生了 ${gate.suppressedSinceLast} 次）` : ''
+        }`,
+      ].join('\n'),
+      broadcast: true,
+    });
+    return { info, alerted: true };
+  }
+
+  private noteModelSuccess(model: string) {
+    if (!this.db.closeIncident(`incident:model:${model}`)) return;
+    this.db.enqueueOutbox({
+      urgency: 'immediate',
+      title: `🟢 模型已恢复：${model}`,
+      body: '该模型又能正常工作了，排队重试中的事件会自动继续处理。',
+      broadcast: true,
+    });
+  }
+
   /** `main` is stored as session-less rows; every other conversation keeps its id. */
   private outboxSession(sessionId?: string | null): string | undefined {
     return sessionId && sessionId !== 'main' ? sessionId : undefined;
@@ -273,7 +325,7 @@ export class AgentHarness {
       this.db.updateEventTriage(event.id, priority, isUrgent ? 95 : 65, '规则兜底初筛（未配置 LLM Key）');
       if (priority === 'P0') {
         this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
+          broadcast: true,
           urgency: 'immediate',
           title: `🚨 [P0] ${event.title}`,
           body: `${event.content.slice(0, 600)}${event.url ? `\n\n[查看原文](${event.url})` : ''}`,
@@ -327,6 +379,7 @@ export class AgentHarness {
         });
       }
 
+      this.noteModelSuccess(fastModel);
       const { priority, score, reason, shortSummary, needsAutonomousAction, actionHint } =
         result.object;
       const nextStatus = priority === 'P2' ? 'done' : 'triaged';
@@ -357,6 +410,7 @@ export class AgentHarness {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.reportModelFailure(err, fastModel);
 
       // Level-2 degradation: both fast & smart models failed -> 0-Token urgent rule fallback
       const urgentFallback = evaluateZeroTokenUrgentFallback(event);
@@ -364,7 +418,7 @@ export class AgentHarness {
         const reason = `${urgentFallback.reason}（双模型不可用，已启用 0-Token 紧急兜底）`;
         this.db.updateEventTriage(event.id, 'P0', urgentFallback.score ?? 90, reason, 'done');
         this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
+          broadcast: true,
           urgency: 'immediate',
           title: `🚨 [0-Token 兜底告警] ${event.title}`,
           body: `${event.content.slice(0, 600)}\n\n> ⚠️ ${reason}`,
@@ -385,18 +439,27 @@ export class AgentHarness {
       });
 
       if (outcome.action === 'dlq') {
-        this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
-          urgency: 'immediate',
-          title: `⚠️ 死信队列（DLQ）告警：事件处理彻底失败`,
-          body: [
-            `- **事件标题**：${event.title}`,
-            `- **来源**：\`${event.source_type}:${event.source_id}\``,
-            `- **重试次数**：已达上限（3 次）`,
-            `- **最后错误**：\`${msg.slice(0, 300)}\``,
-            `\n请前往 \`/admin\` 监控大盘查看死信队列并排查上游模型或数据源状态。`,
-          ].join('\n'),
-        });
+        // Many events usually die together (e.g. model outage): one broadcast per 30 min, not one per event
+        const gate = this.db.throttleAlert('dlq', 30 * 60_000);
+        if (gate.send) {
+          this.db.enqueueOutbox({
+            broadcast: true,
+            urgency: 'immediate',
+            title: `⚠️ 死信队列（DLQ）告警：事件处理彻底失败`,
+            body: [
+              `- **事件标题**：${event.title}`,
+              `- **来源**：\`${event.source_type}:${event.source_id}\``,
+              `- **重试次数**：已达上限（${maxRetries} 次）`,
+              `- **最后错误**：\`${msg.slice(0, 300)}\``,
+              gate.suppressedSinceLast
+                ? `- **另有**：上次告警后还有 ${gate.suppressedSinceLast} 个事件同样进入死信队列（30 分钟内合并提醒）`
+                : '',
+              `\n请前往 \`/admin\` 监控大盘查看死信队列并排查上游模型或数据源状态。`,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          });
+        }
         log.error('Event moved to Dead-Letter Queue (DLQ)', { eventId: event.id, error: msg });
       } else {
         log.warn('Event scheduled for exponential-backoff retry', {
@@ -453,6 +516,7 @@ export class AgentHarness {
         urgency: triage.forceImmediate || triage.priority === 'P0' ? 'immediate' : 'batch',
         replyTitle: triage.priority === 'P0' ? `🚨 ${event.title}` : `💡 主动提醒：${event.title}`,
         autonomousMode: true,
+        broadcast: true,
       });
     } finally {
       // Silent handling (agent chose not to notify) must not leave an empty conversation behind
@@ -488,6 +552,7 @@ export class AgentHarness {
         )}\n请执行该任务；如有需要汇报给用户的内容，请直接输出清晰的中文结论。`,
         urgency: 'immediate',
         replyTitle: `⏰ 定时跟进：${event.title}`,
+        broadcast: true,
       });
     } finally {
       if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
@@ -516,7 +581,7 @@ export class AgentHarness {
         (c, i) => `${i + 1}. [${c.source_type}] **${c.title}**${c.url ? ` ([原文](${c.url}))` : ''}`
       );
       this.db.enqueueOutbox({
-        chatId: this.defaultChatId,
+        broadcast: true,
         sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}（${candidates.length} 条）`,
@@ -546,7 +611,7 @@ export class AgentHarness {
       });
 
       this.db.enqueueOutbox({
-        chatId: this.defaultChatId,
+        broadcast: true,
         sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}`,
@@ -570,7 +635,7 @@ export class AgentHarness {
 
   private async handleInteractiveMessage(event: InboxEvent): Promise<void> {
     const meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
-    const channel = (meta.channel as string | undefined) || 'feishu';
+    const channel = this.channelOfEvent(event, meta);
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
     const text = event.content.trim();
 
@@ -743,7 +808,7 @@ export class AgentHarness {
     const meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
     const approvalId = String(meta.approvalId || '');
     const decision = meta.decision === 'approved' ? 'approved' : 'rejected';
-    const channel = (meta.channel as string | undefined) || 'feishu';
+    const channel = this.channelOfEvent(event, meta);
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
 
     await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
@@ -990,7 +1055,9 @@ export class AgentHarness {
    */
   private buildTools(ctx: {
     runId: string;
-    channel: string;
+    channel?: string;
+    /** Proactive run (RSS / timer / email...): messages the agent sends go to every live channel. */
+    broadcast?: boolean;
     chatId?: string;
     sessionId?: string;
     userPrompt: string;
@@ -1011,12 +1078,13 @@ export class AgentHarness {
         }),
         execute: async ({ title, body, urgency }) => {
           this.db.enqueueOutbox({
-            channel: ctx.channel,
+            channel: ctx.broadcast ? undefined : ctx.channel,
             chatId: ctx.chatId,
             sessionId: this.outboxSession(ctx.sessionId),
             urgency,
             title,
             body,
+            broadcast: ctx.broadcast,
           });
           ctx.onNotified();
           return `已写入 Outbox（urgency=${urgency}），即将推送给用户`;
@@ -1046,9 +1114,10 @@ export class AgentHarness {
           if (isWhitelistedSender(email, whitelist)) {
             const res = await executeAllowedCli('agently-cli', cliArgs);
             this.db.enqueueOutbox({
-              channel: ctx.channel,
+              channel: ctx.broadcast ? undefined : ctx.channel,
               chatId: ctx.chatId,
               sessionId: this.outboxSession(ctx.sessionId),
+              broadcast: ctx.broadcast,
               urgency: 'immediate',
               title: `✉️ 已自动回复白名单邮件：${finalSubject}`,
               body: `**收件人**：\`${email}\`\n**原因**：${reason}\n\n**回复内容**：\n${body.slice(0, 1200)}`,
@@ -1447,7 +1516,7 @@ export class AgentHarness {
       content: userPrompt,
       sender: 'web_user',
       sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
-      rawMeta: { channel: 'feishu', sessionId },
+      rawMeta: { channel: 'web', sessionId },
     });
     const eventId = enq.id!;
     this.db.markEventStatus(eventId, 'processing');
@@ -1456,7 +1525,7 @@ export class AgentHarness {
       const fallback = '⚠️ 尚未在 `.env` 中配置 LLM API Key。';
       emit('delta', { text: fallback });
       const outboxId = this.db.enqueueOutbox({
-        channel: 'feishu',
+        channel: 'web',
         sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
         urgency: 'immediate',
         title: '🤖 Personal Agent',
@@ -1476,8 +1545,8 @@ export class AgentHarness {
 
     const tools = this.buildTools({
       runId,
-      channel: 'feishu',
-      chatId: this.defaultChatId,
+      channel: 'web',
+      chatId: undefined,
       sessionId: effectiveSessionId,
       userPrompt,
       onDeferred: (id) => {
@@ -1563,6 +1632,8 @@ export class AgentHarness {
         usage = r.usage;
       }
 
+      this.noteModelSuccess(this.router.getModelName('smart'));
+
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
           inputTokens: usage?.promptTokens ?? 0,
@@ -1577,8 +1648,7 @@ export class AgentHarness {
       let outboxId: string | null = null;
       if (!proactivelyNotified) {
         outboxId = this.db.enqueueOutbox({
-          channel: 'feishu',
-          chatId: this.defaultChatId,
+          channel: 'web',
           sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
           urgency: 'immediate',
           title: '🤖 Personal Agent',
@@ -1600,6 +1670,7 @@ export class AgentHarness {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(eventId, 'failed', msg);
+      this.reportModelFailure(err, this.router.getModelName('smart'));
       emit('error', { error: msg });
     }
   }
@@ -1614,8 +1685,10 @@ export class AgentHarness {
     replyTitle: string;
     replyToMessageId?: string;
     autonomousMode?: boolean;
+    /** Proactive run: whatever the agent says is pushed to every live channel. */
+    broadcast?: boolean;
   }): Promise<void> {
-    const channel = params.channel ?? 'feishu';
+    const channel = params.channel;
     if (!this.router.isConfigured()) {
       const usage = this.db.getUsageSummaryToday();
       const recent = this.db.getRecentEvents(5);
@@ -1649,6 +1722,7 @@ export class AgentHarness {
     const tools = this.buildTools({
       runId,
       channel,
+      broadcast: params.broadcast,
       chatId: params.chatId,
       sessionId: effectiveSessionId,
       userPrompt: params.userPrompt,
@@ -1718,6 +1792,8 @@ export class AgentHarness {
         });
       }
 
+      this.noteModelSuccess(this.router.getModelName('smart'));
+
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
           inputTokens: result.usage?.promptTokens ?? 0,
@@ -1729,12 +1805,13 @@ export class AgentHarness {
         // (or if it's a P0 event and the agent forgot to call notify_user, fallback-push its text)
         if (!proactivelyNotified && params.urgency === 'immediate' && result.text.trim()) {
           this.db.enqueueOutbox({
-            channel,
+            channel: params.broadcast ? undefined : channel,
             chatId: params.chatId,
             sessionId: this.outboxSession(effectiveSessionId),
             urgency: 'immediate',
             title: params.replyTitle,
             body: result.text.trim(),
+            broadcast: params.broadcast,
           });
         }
         this.db.finishRun(runId, 'completed', {
@@ -1745,12 +1822,13 @@ export class AgentHarness {
       } else {
         if (!proactivelyNotified) {
           this.db.enqueueOutbox({
-            channel,
+            channel: params.broadcast ? undefined : channel,
             chatId: params.chatId,
             sessionId: this.outboxSession(effectiveSessionId),
             urgency: params.urgency,
             title: params.replyTitle,
             body: result.text.trim() || '已完成处理。',
+            broadcast: params.broadcast,
             cardMeta: params.replyToMessageId
               ? { updateMessageId: params.replyToMessageId }
               : undefined,
@@ -1770,12 +1848,22 @@ export class AgentHarness {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(params.event.id, 'failed', msg);
+
+      // A model outage is broadcast ONCE (throttled) by reportModelFailure; don't also spam a card per run.
+      const failure = this.reportModelFailure(err, this.router.getModelName('smart'));
+      const modelDown = failure.info.kind !== 'other';
+      if (params.broadcast && modelDown) return; // proactive run + outage: the broadcast alert covers it
+
       this.db.enqueueOutbox({
-        chatId: params.chatId,
+        // proactive runs have nobody waiting for an answer: keep their errors in-app instead of paging every channel
+        channel: params.broadcast ? 'web' : channel,
+        chatId: params.broadcast ? undefined : params.chatId,
         sessionId: this.outboxSession(effectiveSessionId),
         urgency: 'immediate',
-        title: '⚠️ 处理失败',
-        body: `执行过程中出现错误：\`${msg}\``,
+        title: modelDown ? '⚠️ 模型暂时不可用' : '⚠️ 处理失败',
+        body: modelDown
+          ? `${failure.info.label}。${failure.info.hint}。\n\n原始错误：\`${msg.slice(0, 200)}\``
+          : `执行过程中出现错误：\`${msg}\``,
         cardMeta: params.replyToMessageId ? { updateMessageId: params.replyToMessageId } : undefined,
       });
     }

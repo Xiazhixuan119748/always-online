@@ -80,14 +80,17 @@ async function main() {
 
   const wechat = new WechatClawBotChannel(db, wakeInbox);
 
-  // Auto-detect all live connected channels (Feishu / WeChat / Telegram) for approval broadcasts
-  permissions.setChannelResolver(() => {
+  // Channels that are actually configured/connected. Drives broadcasts, default routing and failover:
+  // a registered-but-unconfigured channel must never be treated as a place a message can be delivered.
+  const liveChannels = (): string[] => {
     const active: string[] = [];
-    if (feishu.isEnabled()) active.push('feishu');
     if (wechat.isConnected()) active.push('wechat');
+    if (feishu.isEnabled()) active.push('feishu');
     if (telegram.isEnabled()) active.push('telegram');
     return active;
-  });
+  };
+  permissions.setChannelResolver(liveChannels);
+  db.setLiveChannelResolver(liveChannels);
 
   const channels = new Map<string, ChannelAdapter>([
     ['feishu', feishu],

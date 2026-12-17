@@ -72,21 +72,21 @@ export class PermissionManager {
       `👉 快捷授权：直接回复 \`approve\`（或「同意」/「批准」）即可批准本条操作，回复 \`reject\`（或「拒绝」）拒绝；也可指定 ID（\`approve ${approvalId}\`）。`,
     ].join('\n');
 
-    for (const channel of channels) {
-      this.db.enqueueOutbox({
-        channel,
-        chatId: channel === 'feishu' ? params.chatId : undefined,
-        sessionId: cardSessionId,
-        urgency: 'immediate',
-        title: `需要审批：${params.toolName}`,
-        body,
-        cardMeta: {
-          kind: 'approval',
-          approvalId,
-          toolName: params.toolName,
-        },
-      });
-    }
+    // One visible card in the web chat + a hidden copy for every other live channel (each with its own retry)
+    this.db.enqueueOutbox({
+      broadcast: true,
+      chatId: params.chatId,
+      chatIdChannel: 'feishu',
+      sessionId: cardSessionId,
+      urgency: 'immediate',
+      title: `需要审批：${params.toolName}`,
+      body,
+      cardMeta: {
+        kind: 'approval',
+        approvalId,
+        toolName: params.toolName,
+      },
+    });
     return { approvalId, notifiedChannels: channels };
   }
 }

@@ -278,7 +278,10 @@ describe('Always-Online 5 Primitives', () => {
 
   it('9. Multi-channel approval broadcast & latest pending shortcut lookup', () => {
     db = new AgentDatabase(':memory:');
-    const perms = new PermissionManager(db, ['make_phone_call'], () => ['feishu', 'wechat']);
+    // In production index.ts gives the DB and the permission manager the same live-channel list
+    const live = () => ['feishu', 'wechat'];
+    db.setLiveChannelResolver(live);
+    const perms = new PermissionManager(db, ['make_phone_call'], live);
 
     const { approvalId, notifiedChannels } = perms.requireDeferredApproval({
       runId: 'run-bc-1',
@@ -295,6 +298,8 @@ describe('Always-Online 5 Primitives', () => {
       pendingOutbox.map((o) => o.channel).sort(),
       ['feishu', 'wechat']
     );
+    // One visible card for the web chat, the other channel gets a hidden copy (no duplicate in the app)
+    assert.equal(pendingOutbox.filter((o) => !o.card_meta?.includes('"hidden":true')).length, 1);
 
     const latest = db.getLatestPendingApproval();
     assert.equal(latest?.id, approvalId);

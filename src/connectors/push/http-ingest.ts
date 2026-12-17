@@ -781,7 +781,7 @@ export class HttpIngestServer {
           title: text.slice(0, 60),
           content: text,
           sender: 'web_user',
-          rawMeta: { channel: 'feishu' },
+          rawMeta: { channel: 'web' },
           sessionId,
         });
         this.onEventEnqueued();

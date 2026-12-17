@@ -57,6 +57,7 @@ export async function pollGitHub(
       log.warn(`GitHub release poll failed: ${repo}`, { failures, error: msg });
       if (failures === 3) {
         db.enqueueOutbox({
+          broadcast: true,
           urgency: 'immediate',
           title: `⚠️ Watchdog 告警：GitHub 监控失败`,
           body: `仓库 **${repo}** 已连续 3 次拉取 Release 失败。\n错误：\`${msg}\``,

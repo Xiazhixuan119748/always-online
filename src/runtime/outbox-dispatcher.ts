@@ -88,6 +88,12 @@ export class OutboxDispatcher {
   }
 
   private async deliver(item: OutboxRow, now = new Date()): Promise<boolean> {
+    // `web` = shown in the app only; there is nothing to push, so it counts as delivered
+    if (item.channel === 'web') {
+      this.db.markOutboxSent(item.id);
+      return true;
+    }
+
     const adapter = this.channels.get(item.channel);
     if (!adapter) {
       log.warn(`No channel adapter registered for "${item.channel}", logging to console`, {
@@ -96,6 +102,12 @@ export class OutboxDispatcher {
       console.log(`\n=== [OUTBOX:${item.channel}] ${item.title} ===\n${item.body}\n`);
       this.db.markOutboxSent(item.id);
       return true;
+    }
+
+    // A registered adapter can still be an inert shell (Feishu without app id, Telegram without token).
+    // Sending to it "succeeds" by printing to the console, which silently loses the message.
+    if (adapter.isLive && !adapter.isLive()) {
+      return this.handleInertChannel(item);
     }
 
     try {
@@ -132,20 +144,48 @@ export class OutboxDispatcher {
     }
   }
 
+  private parseMeta(item: OutboxRow): Record<string, unknown> {
+    try {
+      return item.card_meta ? (JSON.parse(item.card_meta) as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * The message is addressed to a channel that isn't configured/connected. Send it to a live one instead;
+   * if nothing is live it stays in-app (web) and is marked delivered. Broadcast copies are just dropped:
+   * the other copies already cover the live channels.
+   */
+  private handleInertChannel(item: OutboxRow): boolean {
+    const meta = this.parseMeta(item);
+    if (meta.broadcast || meta.mirrorOf) {
+      this.db.markOutboxSent(item.id);
+      return true;
+    }
+    const live = [...this.channels.entries()].find(
+      ([name, adapter]) => name !== item.channel && adapter.isLive?.() === true
+    );
+    if (!live) {
+      log.warn('No live channel; message is visible in the web UI only', { id: item.id, channel: item.channel });
+      this.db.markOutboxSent(item.id);
+      return true;
+    }
+    this.db.redirectOutbox(item.id, live[0]);
+    return false; // picked up by the next flush on the live channel
+  }
+
   /**
    * Retries exhausted on one channel. Don't silently drop the message: re-route it to another channel
    * that is actually live (so the user still gets it on WeChat / Feishu / Telegram). If no other live
    * channel is left, it stays `failed` with the error attached — the web UI always shows it.
    */
   private failover(item: OutboxRow, error: string) {
-    let meta: Record<string, unknown> = {};
-    try {
-      meta = item.card_meta ? (JSON.parse(item.card_meta) as Record<string, unknown>) : {};
-    } catch {
-      meta = {};
-    }
+    const meta = this.parseMeta(item);
     // Housekeeping cards (e.g. "merged" patches of an ack card) aren't worth broadcasting elsewhere
     if (meta.kind === 'merge_ack') return;
+    // Broadcast copies exist for every live channel already; failing over would only create duplicates
+    if (meta.broadcast || meta.mirrorOf) return;
 
     const tried = new Set<string>(Array.isArray(meta.triedChannels) ? (meta.triedChannels as string[]) : []);
     tried.add(item.channel);

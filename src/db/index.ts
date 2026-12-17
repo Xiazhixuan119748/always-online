@@ -200,6 +200,15 @@ export class AgentDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_approvals_status ON pending_approvals(status);
 
+      -- Alert de-duplication + open-incident tracking (model outages etc.)
+      CREATE TABLE IF NOT EXISTS alert_state (
+        key TEXT PRIMARY KEY,
+        last_sent_at TEXT,
+        suppressed INTEGER NOT NULL DEFAULT 0,
+        incident_open INTEGER NOT NULL DEFAULT 0,
+        detail TEXT
+      );
+
       -- Time-boxed "trust this conversation" grants. Opt-in by the user, per conversation + tool, expiring.
       CREATE TABLE IF NOT EXISTS approval_trust (
         session_key TEXT NOT NULL,
@@ -1478,34 +1487,139 @@ export class AgentDatabase {
   }
 
   // === Outbox ===
+  /**
+   * Queue a message for delivery.
+   * - `broadcast: true` fans it out to EVERY live channel: one visible row (shown in the web chat) plus hidden
+   *   mirror rows for the other channels, each with its own retry/failover state.
+   * - Otherwise it goes to `channel`, or to a live channel if none was named (never to an unconfigured one).
+   * - With no live channel at all the row is addressed to `web` (in-app only).
+   * `chatId` is channel-specific: it is only kept for the channel the caller named.
+   */
   enqueueOutbox(params: {
     channel?: string;
     chatId?: string;
+    /** Channel that `chatId` belongs to (needed when broadcasting, e.g. a Feishu chat id). */
+    chatIdChannel?: string;
     sessionId?: string;
     urgency: 'immediate' | 'batch';
     title: string;
     body: string;
     cardMeta?: Record<string, unknown>;
+    broadcast?: boolean;
   }): string {
-    const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-      )
-      .run(
+    const live = this.liveChannels();
+    const targets =
+      params.broadcast && this.liveChannelResolver
+        ? live.length
+          ? live
+          : ['web']
+        : [params.channel ?? this.defaultChannel()];
+
+    const chatFor = (channel: string): string | null => {
+      if (!params.chatId) return null;
+      if (params.chatIdChannel) return params.chatIdChannel === channel ? params.chatId : null;
+      if (params.channel) return params.chatId; // caller named the channel, so the id is theirs
+      return null; // channel picked by us: let the adapter use its own default chat
+    };
+
+    const baseMeta: Record<string, unknown> = { ...(params.cardMeta ?? {}) };
+    if (params.broadcast) baseMeta.broadcast = true;
+
+    const insert = this.db.prepare(
+      `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    );
+
+    let primaryId = '';
+    targets.forEach((channel, index) => {
+      const id = crypto.randomUUID();
+      if (index === 0) primaryId = id;
+      const meta = index === 0 ? baseMeta : { ...baseMeta, hidden: true, mirrorOf: primaryId };
+      insert.run(
         id,
-        params.channel ?? 'feishu',
-        params.chatId ?? null,
+        channel,
+        chatFor(channel),
         params.sessionId ?? null,
         params.urgency,
         params.title,
         params.body,
-        params.cardMeta ? JSON.stringify(params.cardMeta) : null,
+        Object.keys(meta).length ? JSON.stringify(meta) : null,
         now
       );
-    return id;
+    });
+    return primaryId;
+  }
+
+  // === Live-channel awareness (which IM channels are actually configured/connected) ===
+  private liveChannelResolver?: () => string[];
+
+  setLiveChannelResolver(resolver: () => string[]) {
+    this.liveChannelResolver = resolver;
+  }
+
+  liveChannels(): string[] {
+    try {
+      return this.liveChannelResolver?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Channel for messages that don't name one: a live IM channel, else web-only. Legacy `feishu` without a resolver. */
+  defaultChannel(): string {
+    if (!this.liveChannelResolver) return 'feishu';
+    return this.liveChannels()[0] ?? 'web';
+  }
+
+  /** Move a pending message to another channel (e.g. it was addressed to a channel that is no longer live). */
+  redirectOutbox(id: string, toChannel: string) {
+    this.db.prepare(`UPDATE outbox SET channel = ?, chat_id = NULL WHERE id = ?`).run(toChannel, id);
+  }
+
+  // === Alert throttling & incidents (one alert per outage, not one per failure) ===
+  /**
+   * Returns whether an alert for `key` may be sent now. Within the cooldown it is suppressed and counted,
+   * so the next alert can say "N more since last time".
+   */
+  throttleAlert(
+    key: string,
+    cooldownMs: number,
+    now = new Date()
+  ): { send: boolean; suppressedSinceLast: number } {
+    const row = this.db
+      .prepare(`SELECT last_sent_at, suppressed FROM alert_state WHERE key = ?`)
+      .get(key) as { last_sent_at: string | null; suppressed: number } | undefined;
+
+    const due = !row?.last_sent_at || now.getTime() - new Date(row.last_sent_at).getTime() >= cooldownMs;
+    if (due) {
+      this.db
+        .prepare(
+          `INSERT INTO alert_state (key, last_sent_at, suppressed) VALUES (?, ?, 0)
+           ON CONFLICT(key) DO UPDATE SET last_sent_at = excluded.last_sent_at, suppressed = 0`
+        )
+        .run(key, now.toISOString());
+      return { send: true, suppressedSinceLast: row?.suppressed ?? 0 };
+    }
+    this.db.prepare(`UPDATE alert_state SET suppressed = suppressed + 1 WHERE key = ?`).run(key);
+    return { send: false, suppressedSinceLast: 0 };
+  }
+
+  openIncident(key: string, detail = '') {
+    this.db
+      .prepare(
+        `INSERT INTO alert_state (key, incident_open, detail) VALUES (?, 1, ?)
+         ON CONFLICT(key) DO UPDATE SET incident_open = 1, detail = excluded.detail`
+      )
+      .run(key, detail);
+  }
+
+  /** True if an incident was open (i.e. a "recovered" notice is due). */
+  closeIncident(key: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE alert_state SET incident_open = 0 WHERE key = ? AND incident_open = 1`)
+      .run(key);
+    return Number(res.changes) > 0;
   }
 
   getPendingOutbox(urgency?: 'immediate' | 'batch', nowIso = new Date().toISOString()): OutboxRow[] {
