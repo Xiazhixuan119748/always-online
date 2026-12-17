@@ -607,6 +607,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       </div>
       <div class="header-actions">
         <button class="btn-ghost" onclick="startNewChat()">➕ 新对话</button>
+        <button class="btn-ghost" onclick="clearCurrentChat()" title="清空当前对话的全部消息（保留待审批卡片）">🧹 清空对话</button>
         <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
         <button class="btn-ghost" onclick="openSettings()">🎛️ 设置</button>
         <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
@@ -686,7 +687,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       }
       listEl.innerHTML = cachedSessions.map(s => \`
         <div class="session-item \${s.id === currentSessionId ? 'active' : ''}" onclick="selectSession('\${esc(s.id)}')">
-          <span class="session-title" title="\${esc(s.title)}">💬 \${esc(s.title)}</span>
+          <span class="session-title" title="\${esc(s.title)}">\${s.origin === 'auto' ? '🔔' : '💬'} \${esc(s.title)}</span>
           <button class="session-del" title="删除会话" onclick="event.stopPropagation(); deleteSession('\${esc(s.id)}')">✕</button>
         </div>
       \`).join('');
@@ -731,6 +732,19 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         await loadSessions();
         await loadHistory(true);
         document.getElementById('input')?.focus();
+      }
+    }
+
+    async function clearCurrentChat() {
+      if (isStreaming) return;
+      const label = currentSessionId === 'main' ? '主对话' : '当前对话';
+      if (!confirm('确定清空' + label + '的全部消息吗？\\n待审批的卡片会保留，清空后无法恢复。')) return;
+      const res = await fetch('/api/v1/sessions/' + encodeURIComponent(currentSessionId) + '/clear', { method: 'POST' });
+      if (res.ok) {
+        lastRenderKey = '';
+        waitingReply = false;
+        await loadSessions();
+        await loadHistory(true);
       }
     }
 
@@ -1655,6 +1669,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     loadModels();
     loadHistory(true);
     setInterval(() => loadHistory(false), 2000);
+    setInterval(() => { if (!isStreaming) loadSessions(); }, 6000);
 
     async function openSettings() {
       let modal = document.getElementById('settingsModal');

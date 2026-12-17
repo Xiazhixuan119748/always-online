@@ -213,6 +213,19 @@ export class HttpIngestServer {
         return;
       }
 
+      if (
+        req.method === 'POST' &&
+        pathname.startsWith('/api/v1/sessions/') &&
+        pathname.endsWith('/clear')
+      ) {
+        const id = decodeURIComponent(
+          pathname.slice('/api/v1/sessions/'.length, pathname.length - '/clear'.length)
+        );
+        const result = this.db.clearSessionMessages(id || 'main');
+        this.sendJson(res, 200, { ok: true, sessionId: id || 'main', ...result });
+        return;
+      }
+
       if (req.method === 'DELETE' && pathname.startsWith('/api/v1/sessions/')) {
         const id = decodeURIComponent(pathname.slice('/api/v1/sessions/'.length));
         const ok = this.db.deleteSession(id);

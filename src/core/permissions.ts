@@ -61,6 +61,9 @@ export class PermissionManager {
   }): { approvalId: string; notifiedChannels: string[] } {
     const approvalId = this.db.createApproval(params);
     const channels = this.resolveTargetChannels();
+    // Keep the approval card inside the conversation that triggered it (main stays session-less)
+    const snapSession = (params.contextSnapshot as { sessionId?: string } | null)?.sessionId;
+    const cardSessionId = snapSession && snapSession !== 'main' ? snapSession : undefined;
     const body = [
       `**操作**：\`${params.toolName}\``,
       `**原因**：${params.reason}`,
@@ -73,6 +76,7 @@ export class PermissionManager {
       this.db.enqueueOutbox({
         channel,
         chatId: channel === 'feishu' ? params.chatId : undefined,
+        sessionId: cardSessionId,
         urgency: 'immediate',
         title: `需要审批：${params.toolName}`,
         body,

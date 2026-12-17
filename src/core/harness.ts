@@ -32,6 +32,7 @@ import {
 } from '../tools/agent-mail-reply.js';
 import { loadRuntimeSettings } from './settings.js';
 import { createLogger } from '../utils/logger.js';
+import { cleanSessionTitle } from '../utils/relatedness.js';
 
 const log = createLogger('harness');
 
@@ -199,6 +200,44 @@ export class AgentHarness {
     private readonly defaultChatId?: string,
     private readonly onEventEnqueued?: () => void
   ) {}
+
+  /**
+   * Proactive events (RSS / email / timers / digest) must not pile into the main chat.
+   * If the event is topically related to a recent auto conversation it joins it, otherwise it opens a new one.
+   * Zero-Token keyword heuristic — see utils/relatedness.ts.
+   */
+  private routeProactiveEvent(
+    event: InboxEvent,
+    opts: { title?: string; sourceKey?: string; burstMs?: number } = {}
+  ): { sessionId: string; created: boolean } {
+    if (event.session_id) return { sessionId: event.session_id, created: false };
+
+    const sourceKey = opts.sourceKey ?? `${event.source_type}:${event.source_id}`;
+    const text = [event.title, event.sender ?? '', event.content.slice(0, 800)].join(' ');
+    const related = this.db.findRelatedAutoSession({ sourceKey, text, burstMs: opts.burstMs });
+
+    let sessionId: string;
+    let created = false;
+    if (related) {
+      sessionId = related;
+      this.db.appendSessionTopic(sessionId, text.slice(0, 400));
+    } else {
+      sessionId = this.db.createAutoSession({
+        title: cleanSessionTitle(opts.title ?? event.title),
+        sourceKey,
+        topicText: text,
+      }).id;
+      created = true;
+    }
+    this.db.assignEventSession(event.id, sessionId);
+    event.session_id = sessionId;
+    return { sessionId, created };
+  }
+
+  /** `main` is stored as session-less rows; every other conversation keeps its id. */
+  private outboxSession(sessionId?: string | null): string | undefined {
+    return sessionId && sessionId !== 'main' ? sessionId : undefined;
+  }
 
   async handleEvent(event: InboxEvent): Promise<void> {
     if (
@@ -405,14 +444,20 @@ export class AgentHarness {
       .filter(Boolean)
       .join('\n');
 
-    await this.runInteractiveLoop({
-      event,
-      chatId: this.defaultChatId,
-      userPrompt: prompt,
-      urgency: triage.forceImmediate || triage.priority === 'P0' ? 'immediate' : 'batch',
-      replyTitle: triage.priority === 'P0' ? `🚨 ${event.title}` : `💡 主动提醒：${event.title}`,
-      autonomousMode: true,
-    });
+    const routed = this.routeProactiveEvent(event, { title: event.title });
+    try {
+      await this.runInteractiveLoop({
+        event,
+        chatId: this.defaultChatId,
+        userPrompt: prompt,
+        urgency: triage.forceImmediate || triage.priority === 'P0' ? 'immediate' : 'batch',
+        replyTitle: triage.priority === 'P0' ? `🚨 ${event.title}` : `💡 主动提醒：${event.title}`,
+        autonomousMode: true,
+      });
+    } finally {
+      // Silent handling (agent chose not to notify) must not leave an empty conversation behind
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
+    }
   }
 
   /**
@@ -431,17 +476,22 @@ export class AgentHarness {
       return;
     }
 
-    // Agent self-set timer wakeup
+    // Agent self-set timer wakeup: each reminder is its own topic unless it matches a recent conversation
     const chatId = (payload.chatId as string | undefined) || this.defaultChatId;
-    await this.runInteractiveLoop({
-      event,
-      chatId,
-      userPrompt: `【定时唤醒任务触发】\n任务名称：${event.title}\n任务说明：${String(
-        payload.instruction ?? event.content
-      )}\n请执行该任务；如有需要汇报给用户的内容，请直接输出清晰的中文结论。`,
-      urgency: 'immediate',
-      replyTitle: `⏰ 定时跟进：${event.title}`,
-    });
+    const routed = this.routeProactiveEvent(event, { title: event.title });
+    try {
+      await this.runInteractiveLoop({
+        event,
+        chatId,
+        userPrompt: `【定时唤醒任务触发】\n任务名称：${event.title}\n任务说明：${String(
+          payload.instruction ?? event.content
+        )}\n请执行该任务；如有需要汇报给用户的内容，请直接输出清晰的中文结论。`,
+        urgency: 'immediate',
+        replyTitle: `⏰ 定时跟进：${event.title}`,
+      });
+    } finally {
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
+    }
   }
 
   private async runDigestSynthesis(event: InboxEvent, digestTitle: string): Promise<void> {
@@ -452,12 +502,22 @@ export class AgentHarness {
       return;
     }
 
+    // Every digest is its own conversation ("早间简报 · 12-17"), never appended to the main chat
+    const mmdd = new Date().toISOString().slice(5, 10);
+    const routed = this.routeProactiveEvent(event, {
+      title: `${digestTitle} · ${mmdd}`,
+      sourceKey: `digest:${digestTitle}`,
+      burstMs: 10 * 60 * 1000, // a double-clicked "今日简报" reuses the same digest conversation
+    });
+    const digestSessionId = this.outboxSession(routed.sessionId);
+
     if (!this.router.isConfigured()) {
       const lines = candidates.map(
         (c, i) => `${i + 1}. [${c.source_type}] **${c.title}**${c.url ? ` ([原文](${c.url}))` : ''}`
       );
       this.db.enqueueOutbox({
         chatId: this.defaultChatId,
+        sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}（${candidates.length} 条）`,
         body: lines.join('\n'),
@@ -487,6 +547,7 @@ export class AgentHarness {
 
       this.db.enqueueOutbox({
         chatId: this.defaultChatId,
+        sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}`,
         body: result.text.trim(),
@@ -503,6 +564,7 @@ export class AgentHarness {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(event.id, 'failed', msg);
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
     }
   }
 
@@ -823,6 +885,7 @@ export class AgentHarness {
           this.db.enqueueOutbox({
             channel: ctx.channel,
             chatId: ctx.chatId,
+            sessionId: this.outboxSession(ctx.sessionId),
             urgency,
             title,
             body,
@@ -857,7 +920,7 @@ export class AgentHarness {
             this.db.enqueueOutbox({
               channel: ctx.channel,
               chatId: ctx.chatId,
-              sessionId: ctx.sessionId,
+              sessionId: this.outboxSession(ctx.sessionId),
               urgency: 'immediate',
               title: `✉️ 已自动回复白名单邮件：${finalSubject}`,
               body: `**收件人**：\`${email}\`\n**原因**：${reason}\n\n**回复内容**：\n${body.slice(0, 1200)}`,
@@ -1511,6 +1574,7 @@ export class AgentHarness {
           this.db.enqueueOutbox({
             channel,
             chatId: params.chatId,
+            sessionId: this.outboxSession(effectiveSessionId),
             urgency: 'immediate',
             title: params.replyTitle,
             body: result.text.trim(),
@@ -1526,6 +1590,7 @@ export class AgentHarness {
           this.db.enqueueOutbox({
             channel,
             chatId: params.chatId,
+            sessionId: this.outboxSession(effectiveSessionId),
             urgency: params.urgency,
             title: params.replyTitle,
             body: result.text.trim() || '已完成处理。',
@@ -1550,6 +1615,7 @@ export class AgentHarness {
       this.db.markEventStatus(params.event.id, 'failed', msg);
       this.db.enqueueOutbox({
         chatId: params.chatId,
+        sessionId: this.outboxSession(effectiveSessionId),
         urgency: 'immediate',
         title: '⚠️ 处理失败',
         body: `执行过程中出现错误：\`${msg}\``,

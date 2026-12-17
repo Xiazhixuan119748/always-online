@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { isTopicRelated } from '../utils/relatedness.js';
 
 export type EventSourceType =
   | 'feishu_message'
@@ -314,6 +315,17 @@ export class AgentDatabase {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN summarized_until_at TEXT;`);
     } catch {
       // column already exists
+    }
+    for (const col of [
+      `ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';`,
+      `ALTER TABLE sessions ADD COLUMN source_key TEXT;`,
+      `ALTER TABLE sessions ADD COLUMN topic_text TEXT;`,
+    ]) {
+      try {
+        this.db.exec(col);
+      } catch {
+        // column already exists
+      }
     }
     try {
       this.db.exec(`ALTER TABLE event_inbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`);
@@ -714,10 +726,193 @@ export class AgentDatabase {
     return { id, title, created_at: now, updated_at: now };
   }
 
-  listSessions(limit = 40): Array<{ id: string; title: string; created_at: string; updated_at: string }> {
+  listSessions(
+    limit = 40
+  ): Array<{ id: string; title: string; origin: string; created_at: string; updated_at: string }> {
     return this.db
-      .prepare(`SELECT id, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`)
-      .all(limit) as Array<{ id: string; title: string; created_at: string; updated_at: string }>;
+      .prepare(
+        `SELECT id, title, COALESCE(origin, 'user') AS origin, created_at, updated_at
+         FROM sessions WHERE id <> 'main' ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      title: string;
+      origin: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+  }
+
+  /** Create a conversation opened automatically by a proactive event (RSS / email / timer / digest ...). */
+  createAutoSession(params: { title: string; sourceKey: string; topicText: string }): {
+    id: string;
+    title: string;
+  } {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, title, origin, source_key, topic_text, created_at, updated_at)
+         VALUES (?, ?, 'auto', ?, ?, ?, ?)`
+      )
+      .run(id, params.title, params.sourceKey, params.topicText.slice(0, 1500), now, now);
+    return { id, title: params.title };
+  }
+
+  /**
+   * Find a recent auto-created conversation this proactive event belongs to.
+   * Related = enough distinctive keyword overlap. Independent items from one feed (e.g. 8 unrelated HN
+   * posts) must NOT be lumped together, so same-source merging is opt-in (`burstMs`, used by digests).
+   * Zero-Token: pure string heuristics, no LLM involved.
+   */
+  findRelatedAutoSession(params: {
+    sourceKey: string;
+    text: string;
+    windowMs?: number;
+    burstMs?: number;
+  }): string | null {
+    const now = Date.now();
+    const windowMs = params.windowMs ?? 12 * 60 * 60 * 1000;
+    const burstMs = params.burstMs ?? 0;
+    const cutoff = new Date(now - windowMs).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT id, title, source_key, topic_text, updated_at FROM sessions
+         WHERE origin = 'auto' AND updated_at > ? ORDER BY updated_at DESC LIMIT 8`
+      )
+      .all(cutoff) as Array<{
+      id: string;
+      title: string;
+      source_key: string | null;
+      topic_text: string | null;
+      updated_at: string;
+    }>;
+
+    for (const row of rows) {
+      const ageMs = now - new Date(row.updated_at).getTime();
+      if (burstMs > 0 && row.source_key && row.source_key === params.sourceKey && ageMs <= burstMs) {
+        return row.id;
+      }
+      if (isTopicRelated(params.text, `${row.title} ${row.topic_text ?? ''}`)) return row.id;
+    }
+    return null;
+  }
+
+  /** Remember more of what an auto conversation is about so later events can be matched against it. */
+  appendSessionTopic(id: string, text: string) {
+    const row = this.db.prepare(`SELECT topic_text FROM sessions WHERE id = ?`).get(id) as
+      | { topic_text: string | null }
+      | undefined;
+    if (!row) return;
+    const merged = `${row.topic_text ?? ''} ${text}`.trim().slice(-1500);
+    this.db
+      .prepare(`UPDATE sessions SET topic_text = ?, updated_at = ? WHERE id = ?`)
+      .run(merged, new Date().toISOString(), id);
+  }
+
+  assignEventSession(eventId: string, sessionId: string) {
+    this.db.prepare(`UPDATE event_inbox SET session_id = ? WHERE id = ?`).run(sessionId, eventId);
+  }
+
+  /**
+   * An auto conversation is only worth keeping if the agent actually said something in it
+   * (or is waiting on an approval that will). Silent event handling must not leave empty sessions.
+   */
+  discardAutoSessionIfUnused(sessionId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT origin FROM sessions WHERE id = ?`)
+      .get(sessionId) as { origin: string } | undefined;
+    if (!row || row.origin !== 'auto') return false;
+
+    const outbox = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM outbox WHERE session_id = ?`)
+      .get(sessionId) as { n: number };
+    if (outbox.n > 0) return false;
+
+    const pending = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pending_approvals
+         WHERE status = 'pending' AND context_snapshot LIKE ?`
+      )
+      .get(`%"sessionId":"${sessionId}"%`) as { n: number };
+    if (pending.n > 0) return false;
+
+    this.db.prepare(`UPDATE event_inbox SET session_id = NULL WHERE session_id = ?`).run(sessionId);
+    this.db.prepare(`DELETE FROM session_summaries WHERE session_id = ?`).run(sessionId);
+    this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(sessionId);
+    return true;
+  }
+
+  /**
+   * Clear one conversation (`main` = session_id IS NULL).
+   * Keeps: undelivered approval cards still awaiting a decision, system Watchdog cards, and
+   * non-chat inbox events (their idempotency keys stop RSS items from being re-ingested).
+   */
+  clearSessionMessages(sessionId: string): { outboxDeleted: number; eventsDeleted: number } {
+    const isMain = !sessionId || sessionId === 'main';
+    const key = isMain ? 'main' : sessionId;
+
+    const pendingApprovalIds = new Set(
+      (
+        this.db.prepare(`SELECT id FROM pending_approvals WHERE status = 'pending'`).all() as Array<{
+          id: string;
+        }>
+      ).map((r) => r.id)
+    );
+
+    const outboxRows = (
+      isMain
+        ? this.db
+            .prepare(`SELECT id, title, card_meta FROM outbox WHERE session_id IS NULL`)
+            .all()
+        : this.db.prepare(`SELECT id, title, card_meta FROM outbox WHERE session_id = ?`).all(key)
+    ) as Array<{ id: string; title: string; card_meta: string | null }>;
+
+    const deletableOutbox = outboxRows.filter((o) => {
+      if (o.title.includes('Watchdog')) return false;
+      if (o.card_meta) {
+        try {
+          const meta = JSON.parse(o.card_meta) as { approvalId?: string };
+          if (meta.approvalId && pendingApprovalIds.has(meta.approvalId)) return false;
+        } catch {
+          // ignore malformed meta
+        }
+      }
+      return true;
+    });
+
+    this.db.exec('BEGIN');
+    try {
+      const delFeedback = this.db.prepare(`DELETE FROM feedback WHERE outbox_id = ?`);
+      const delOutbox = this.db.prepare(`DELETE FROM outbox WHERE id = ?`);
+      for (const o of deletableOutbox) {
+        delFeedback.run(o.id);
+        delOutbox.run(o.id);
+      }
+
+      const chatTypes = `('web_message','feishu_message','wechat_message','telegram_message')`;
+      const evRes = isMain
+        ? this.db
+            .prepare(
+              `DELETE FROM event_inbox WHERE session_id IS NULL AND source_type IN ${chatTypes}
+               AND status IN ('done','failed')`
+            )
+            .run()
+        : this.db
+            .prepare(
+              `DELETE FROM event_inbox WHERE session_id = ? AND source_type IN ${chatTypes}
+               AND status IN ('done','failed')`
+            )
+            .run(key);
+
+      this.clearSessionSummaryNodes(key);
+      this.updateSessionSummaryWithCursor(key, '', null);
+      this.db.exec('COMMIT');
+      return { outboxDeleted: deletableOutbox.length, eventsDeleted: Number(evRes.changes) };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   touchSession(id: string, firstMessageTitle?: string) {
