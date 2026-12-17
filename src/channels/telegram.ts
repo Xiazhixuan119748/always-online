@@ -1,5 +1,5 @@
 import type { AgentDatabase } from '../db/index.js';
-import type { ChannelAdapter, OutboundMessage } from './types.js';
+import type { ChannelAdapter, OutboundMessage, SendResult } from './types.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('telegram-channel');
@@ -11,6 +11,7 @@ interface TelegramUpdate {
     chat: { id: number };
     from?: { id: number; username?: string; first_name?: string };
     text?: string;
+    reply_to_message?: { message_id: number };
   };
   callback_query?: {
     id: string;
@@ -36,6 +37,10 @@ export class TelegramChannel implements ChannelAdapter {
     private readonly db: AgentDatabase,
     private readonly onEventEnqueued: () => void
   ) {}
+
+  isLive(): boolean {
+    return this.isEnabled();
+  }
 
   isEnabled(): boolean {
     return Boolean(this.config.botToken);
@@ -97,7 +102,14 @@ export class TelegramChannel implements ChannelAdapter {
         title: text.slice(0, 60),
         content: text,
         sender: upd.message.from?.username || upd.message.from?.first_name || 'telegram_user',
-        rawMeta: { chatId, channel: 'telegram' },
+        rawMeta: {
+          chatId,
+          channel: 'telegram',
+          // Telegram tells us exactly which bot message this is a reply to
+          replyToMessageIds: upd.message.reply_to_message
+            ? [String(upd.message.reply_to_message.message_id)]
+            : [],
+        },
       });
       this.onEventEnqueued();
       return;
@@ -132,7 +144,7 @@ export class TelegramChannel implements ChannelAdapter {
     }
   }
 
-  async send(message: OutboundMessage): Promise<void> {
+  async send(message: OutboundMessage): Promise<SendResult | void> {
     if (!this.isEnabled()) return;
     const chatId = message.chatId || this.config.defaultChatId;
     if (!chatId) {
@@ -165,6 +177,9 @@ export class TelegramChannel implements ChannelAdapter {
     if (!res.ok) {
       throw new Error(`Telegram sendMessage failed: HTTP ${res.status}`);
     }
+    const json = (await res.json().catch(() => null)) as { result?: { message_id?: number } } | null;
+    const messageId = json?.result?.message_id;
+    return messageId !== undefined ? { messageId: String(messageId) } : undefined;
   }
 
   async stop(): Promise<void> {

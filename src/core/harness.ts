@@ -574,6 +574,10 @@ export class AgentHarness {
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
     const text = event.content.trim();
 
+    // A reply to one of our messages continues THAT conversation (Anthropic: replies resume the
+    // original session). Plain, non-quoted messages stay in the main chat.
+    this.applyReplySession(event, channel);
+
     // Fast-path text approval command: "approve <id>" or "reject <id>"
     const approvalMatch = text.match(/^(approve|reject)\s+([a-f0-9-]+)$/i);
     if (approvalMatch) {
@@ -602,15 +606,137 @@ export class AgentHarness {
       }
     }
 
+    // Fold any other messages the user sent in the meantime into this same run, so the agent reads
+    // them together and answers once (fewer tokens, no duplicate replies).
+    const merged = await this.collectMergeableMessages(event, channel);
     await this.runInteractiveLoop({
       event,
       channel,
       chatId,
-      userPrompt: text,
+      userPrompt: merged.prompt,
+      mergedEventIds: merged.events.map((e) => e.id),
       urgency: 'immediate',
       replyTitle: '🤖 Personal Agent',
       replyToMessageId: meta.ackMessageId as string | undefined,
     });
+    this.finishMergedMessages(event, merged.events, channel, chatId);
+  }
+
+  private static isApprovalText(text: string): boolean {
+    const t = text.trim();
+    return (
+      /^(approve|reject)\s+[a-f0-9-]+$/i.test(t) || /^(?:approve|同意|批准|通过|reject|拒绝|不同意)$/i.test(t)
+    );
+  }
+
+  /**
+   * Which existing conversation (if any) does this IM message reply to?
+   * Pure lookup — no side effects. Uses the platform's own reply-to message id when available,
+   * otherwise the quoted text.
+   */
+  private resolveReplySession(event: InboxEvent, channel: string): string | null {
+    if (event.session_id) return event.session_id;
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
+    } catch {
+      return null;
+    }
+    const ids = Array.isArray(meta.replyToMessageIds) ? meta.replyToMessageIds.map(String) : [];
+    let hit = ids.length
+      ? this.db.findReplySession({ channel, platformMessageIds: ids })
+      : { matched: false, sessionId: null as string | null };
+    if (!hit.matched && typeof meta.quotedText === 'string' && meta.quotedText.trim()) {
+      hit = this.db.findReplySessionByQuote({
+        channel,
+        chatId: typeof meta.chatId === 'string' ? meta.chatId : null,
+        quotedText: meta.quotedText,
+      });
+    }
+    return hit.matched && hit.sessionId && this.db.sessionExists(hit.sessionId) ? hit.sessionId : null;
+  }
+
+  private applyReplySession(event: InboxEvent, channel: string): void {
+    if (event.session_id) return;
+    const sessionId = this.resolveReplySession(event, channel);
+    if (!sessionId) return;
+    this.db.assignEventSession(event.id, sessionId);
+    event.session_id = sessionId;
+  }
+
+  /**
+   * Take every other still-pending message from the same chat and conversation so they run together.
+   * IM users send bursts; a short settle window lets the burst finish arriving first.
+   */
+  private async collectMergeableMessages(
+    event: InboxEvent,
+    channel: string
+  ): Promise<{ events: InboxEvent[]; prompt: string }> {
+    const text = event.content.trim();
+    if (AgentHarness.isApprovalText(text)) return { events: [], prompt: text };
+
+    const settleMs = Number(process.env.MESSAGE_MERGE_SETTLE_MS ?? 1500);
+    if (event.source_type !== 'web_message' && settleMs > 0) {
+      const waitMs = settleMs - (Date.now() - new Date(event.created_at).getTime());
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    const chatKey = (e: InboxEvent): string => {
+      try {
+        const m = e.raw_meta ? (JSON.parse(e.raw_meta) as Record<string, unknown>) : {};
+        return String(m.chatId ?? '');
+      } catch {
+        return '';
+      }
+    };
+
+    const candidates = this.db.listPendingChatSiblings(event).filter((sib) => {
+      if (AgentHarness.isApprovalText(sib.content)) return false;
+      if (chatKey(sib) !== chatKey(event)) return false;
+      const sibSession = this.resolveReplySession(sib, channel) ?? sib.session_id ?? null;
+      return sibSession === (event.session_id ?? null);
+    });
+
+    const claimed = new Set(this.db.claimEvents(candidates.map((c) => c.id)));
+    const siblings = candidates.filter((c) => claimed.has(c.id));
+    for (const sib of siblings) this.applyReplySession(sib, channel);
+
+    return {
+      events: siblings,
+      prompt: [text, ...siblings.map((s) => s.content.trim())].filter(Boolean).join('\n'),
+    };
+  }
+
+  /** Close out the folded-in messages with the same outcome as the run that answered them. */
+  private finishMergedMessages(
+    event: InboxEvent,
+    merged: InboxEvent[],
+    channel: string,
+    chatId?: string
+  ): void {
+    if (merged.length === 0) return;
+    const failed = this.db.getInboxEvent(event.id)?.status === 'failed';
+    for (const sib of merged) {
+      this.db.markEventStatus(sib.id, failed ? 'failed' : 'done', failed ? 'merged run failed' : undefined);
+
+      // Feishu showed a "收到，正在处理…" card for each message; settle the ones we folded in
+      try {
+        const m = sib.raw_meta ? (JSON.parse(sib.raw_meta) as Record<string, unknown>) : {};
+        if (m.ackMessageId) {
+          this.db.enqueueOutbox({
+            channel,
+            chatId,
+            sessionId: this.outboxSession(event.session_id),
+            urgency: 'immediate',
+            title: '✅ 已与同一轮消息合并处理',
+            body: `> ${sib.content.slice(0, 80)}`,
+            cardMeta: { updateMessageId: String(m.ackMessageId), kind: 'merge_ack', hidden: true },
+          });
+        }
+      } catch {
+        // ack patching is best-effort
+      }
+    }
   }
 
   private async handleApprovalCallback(event: InboxEvent): Promise<void> {
@@ -650,6 +776,8 @@ export class AgentHarness {
         urgency: 'immediate',
         title: '审批已处理',
         body: `审批 \`${approvalId}\` 当前状态为 \`${row.status}\`，无需重复操作。`,
+        // Pure duplicate-receipt noise in the web chat; still delivered to IM channels
+        cardMeta: { kind: 'receipt', hidden: true },
       });
       return;
     }
@@ -816,7 +944,7 @@ export class AgentHarness {
       '## 身份与运行环境（Always-Online 5-Primitives Runtime）',
       '你的唯一身份是 **Always-Online** —— 常驻在用户本机的 7×24 个人 AI 助理。无论底层路由到哪家大模型，被问及「你是谁」或自我介绍时，都必须以 **Always-Online 个人 AI 助理** 身份回答，绝不要自称 Kimi、Moonshot AI、ChatGPT、OpenAI、Claude、Gemini 或任何底层模型厂商名称。',
       '你拥有以下原语与能力，自行决定何时组合使用：',
-      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）会自动挂起审批卡片，审批通过后在脱敏环境中执行并续跑。',
+      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）：工作区内只读命令自动执行，脚本/联网类会弹窗请用户审批（用户可选信任本对话一段时间），通过后在脱敏环境中执行并续跑。',
       '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令与 `--help` 自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
       '- **自管理上下文与记忆（`manage_context` / `read_memory` / `search_memory` / `write_memory`）**：可随时整理当前会话摘要，或检索/沉淀长期偏好、待办与事实到 `memory/`。',
       '- **按需技能与主动调度（`load_skill` / `set_timer` / `notify_user`）**：按需加载 `skills/` 规范，按需设定未来定时唤醒或主动推送。',
@@ -1102,16 +1230,41 @@ export class AgentHarness {
       }),
       run_shell: tool({
         description:
-          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。所有命令均需用户审批卡片确认后执行，执行完毕会自动续跑后续步骤。',
+          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。仅限工作区内的只读命令（ls/cat/head/tail/grep/wc 等）会自动执行；脚本、联网等其他命令需用户在弹窗中审批（用户可选「信任本对话 30 分钟」免再审批）。审批通过后自动续跑后续步骤。请尽量把多步操作合并成一条命令，减少打扰。',
         parameters: z.object({
           command: z.string().describe('要在 workspace/ 内执行的命令，如 python3 analyze.py'),
           reason: z.string().describe('本次执行的目的（展示给用户审批）'),
         }),
         execute: async ({ command, reason }) => {
-          const check = classifyShellCommand(command);
+          const wsDir = getWorkspaceDir();
+          const check = classifyShellCommand(command, { workspaceDir: wsDir });
           if (!check.allowed) {
             return `拒绝执行：${check.reason}`;
           }
+
+          // Tier 1: provably read-only commands. Tier 2: the user explicitly trusted this conversation for a while.
+          const sessionKey = this.outboxSession(ctx.sessionId) ?? 'main';
+          const via: 'safe-readonly' | 'trust-window' | null = check.autoApprove
+            ? 'safe-readonly'
+            : this.db.getActiveApprovalTrust(sessionKey, 'run_shell')
+              ? 'trust-window'
+              : null;
+          if (via) {
+            this.db.recordAutoApproval({
+              runId: ctx.runId,
+              toolName: 'run_shell',
+              toolArgs: { command },
+              reason,
+              sessionId: sessionKey,
+              via,
+            });
+            const res = await executeWorkspaceShell(wsDir, command);
+            const out = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+            return `已在隔离工作区执行（${
+              via === 'safe-readonly' ? '只读命令自动放行' : '信任窗口内自动放行'
+            }）exitCode=${res.exitCode}\n${out.slice(0, 6000)}`;
+          }
+
           const { approvalId } = this.permissions.requireDeferredApproval({
             runId: ctx.runId,
             chatId: ctx.chatId,
@@ -1456,6 +1609,7 @@ export class AgentHarness {
     channel?: string;
     chatId?: string;
     userPrompt: string;
+    mergedEventIds?: string[];
     urgency: 'immediate' | 'batch';
     replyTitle: string;
     replyToMessageId?: string;
@@ -1510,7 +1664,10 @@ export class AgentHarness {
       const sessionSummary = this.db.formatHierarchicalSummary(effectiveSessionId);
       const recentTurns = params.autonomousMode
         ? []
-        : this.db.getSessionRecentTurns(effectiveSessionId, 300, params.event.id);
+        : this.db.getSessionRecentTurns(effectiveSessionId, 300, [
+            params.event.id,
+            ...(params.mergedEventIds ?? []),
+          ]);
       const messages = [
         ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
         { role: 'user' as const, content: params.userPrompt },

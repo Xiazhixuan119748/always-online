@@ -357,6 +357,77 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     .btn-approve { background: #10b981; }
     .btn-reject { background: #ef4444; }
 
+    /* Compact in-chat approval row (the real decision happens in the popup) */
+    .apv-card {
+      display: flex; align-items: center; gap: 10px; max-width: 640px;
+      padding: 10px 12px; border-radius: 12px; font-size: 13px;
+      border: 1px solid var(--border); background: var(--surface);
+    }
+    .apv-card.pending { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.09); }
+    .apv-card.done { padding: 6px 12px; font-size: 12px; color: var(--muted); }
+    .apv-card-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Approval popup */
+    .approval-sheet {
+      width: 540px; max-width: 100%; max-height: 92vh; overflow: auto;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 20px;
+      box-shadow: 0 24px 70px rgba(0,0,0,0.5); padding: 22px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .apv-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .apv-badge {
+      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      color: #b45309; background: rgba(245,158,11,0.16);
+    }
+    .apv-count { font-size: 12px; color: var(--muted); margin-left: auto; }
+    .apv-title { font-size: 17px; font-weight: 600; line-height: 1.45; }
+    .apv-meta { font-size: 12px; color: var(--muted); }
+    .apv-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .apv-code {
+      background: #0b0d12; color: #e5e7eb; border-radius: 12px; padding: 12px 14px;
+      font: 12.5px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap; overflow-wrap: anywhere; max-height: 210px; overflow: auto;
+      border: 1px solid #1f2430;
+    }
+    .apv-safe { list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .apv-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 2px; }
+    .apv-btn {
+      padding: 9px 14px; border-radius: 10px; font-size: 13px; cursor: pointer;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    }
+    .apv-btn:hover { background: var(--surface-hover); }
+    .apv-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .apv-btn.primary:hover { filter: brightness(1.08); }
+    .apv-btn.reject:hover { color: var(--urgent); border-color: var(--urgent); }
+    .apv-foot { font-size: 11px; color: var(--muted); line-height: 1.55; }
+    .apv-pill {
+      display: none; align-items: center; gap: 6px; font-size: 12px; padding: 4px 10px;
+      border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+      color: var(--text); cursor: pointer;
+    }
+    .apv-pill.show { display: inline-flex; }
+    .apv-pill.warn { border-color: rgba(245,158,11,0.6); background: rgba(245,158,11,0.12); }
+
+    /* Header: never wrap, keep primary actions visible, tuck the rest into a menu */
+    header .btn-ghost, header .status-pill, header .apv-pill { white-space: nowrap; flex-shrink: 0; }
+    header .brand { min-width: 0; flex-wrap: nowrap; gap: 8px; }
+    header .brand > span:not(.online-dot) { white-space: nowrap; }
+    .model-select { max-width: 170px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+    .header-actions { position: relative; flex-shrink: 0; }
+    .more-menu {
+      display: none; position: absolute; right: 0; top: calc(100% + 10px); z-index: 60;
+      min-width: 180px; padding: 6px; flex-direction: column; gap: 2px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+      box-shadow: 0 14px 40px rgba(0,0,0,0.35);
+    }
+    .more-menu.open { display: flex; }
+    .more-menu .btn-ghost { border: none; justify-content: flex-start; width: 100%; padding: 9px 12px; }
+    @media (max-width: 1100px) { header #modelStatus { display: none; } }
+    @media (max-width: 860px) {
+      header .btn-ghost .lbl { display: none; }
+      .model-select { max-width: 120px; }
+    }
+
     .thinking {
       display: inline-flex;
       align-items: center;
@@ -604,14 +675,19 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         <span>Personal Agent</span>
         <select class="model-select" id="modelPicker" onchange="switchModel(this.value)" title="一键热切换主模型"></select>
         <span class="status-pill" id="modelStatus">7×24 在线</span>
+        <button class="apv-pill warn" id="approvalBadge" onclick="openFirstApproval()" title="有操作在等你确认"></button>
+        <button class="apv-pill" id="trustChip" onclick="revokeTrust()" title="点击立即撤销免审批"></button>
       </div>
       <div class="header-actions">
-        <button class="btn-ghost" onclick="startNewChat()">➕ 新对话</button>
-        <button class="btn-ghost" onclick="clearCurrentChat()" title="清空当前对话的全部消息（保留待审批卡片）">🧹 清空对话</button>
-        <button class="btn-ghost" onclick="openConnections()">🔌 连接数据源</button>
-        <button class="btn-ghost" onclick="openSettings()">🎛️ 设置</button>
-        <button class="btn-ghost" onclick="triggerDigest()">📰 今日简报</button>
-        <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
+        <button class="btn-ghost" onclick="startNewChat()" title="新建对话">➕<span class="lbl"> 新对话</span></button>
+        <button class="btn-ghost" onclick="clearCurrentChat()" title="清空当前对话的全部消息（保留待审批卡片）">🧹<span class="lbl"> 清空对话</span></button>
+        <button class="btn-ghost" onclick="toggleMoreMenu(event)" title="更多" aria-haspopup="true">⋯<span class="lbl"> 更多</span></button>
+        <div class="more-menu" id="moreMenu">
+          <button class="btn-ghost" onclick="closeMoreMenu(); openConnections()">🔌 连接数据源</button>
+          <button class="btn-ghost" onclick="closeMoreMenu(); openSettings()">🎛️ 设置</button>
+          <button class="btn-ghost" onclick="closeMoreMenu(); triggerDigest()">📰 今日简报</button>
+          <a class="btn-ghost" href="/admin">⚙️ 架构视图</a>
+        </div>
       </div>
     </header>
 
@@ -624,6 +700,30 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         <textarea id="input" rows="1" placeholder="随时发消息，比如：今天有什么新消息？/ 帮我定个提醒 / 记住我关注 AI Agent…" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
         <button class="send-btn" id="sendBtn" onclick="sendMessage()">发送</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Approval popup: a human decision point for anything beyond the safe read-only tier -->
+  <div class="modal-backdrop" id="approvalModal">
+    <div class="approval-sheet" role="dialog" aria-modal="true" aria-labelledby="apvTitle">
+      <div class="apv-head">
+        <span class="apv-badge">🔐 需要你确认</span>
+        <span class="apv-count" id="apvCount"></span>
+        <button class="icon-btn" onclick="dismissApproval()" title="稍后处理（Esc）">✕</button>
+      </div>
+      <div class="apv-title" id="apvTitle"></div>
+      <div class="apv-meta" id="apvMeta"></div>
+      <div>
+        <div class="apv-label" id="apvCodeLabel">将要执行</div>
+        <pre class="apv-code" id="apvCode"></pre>
+      </div>
+      <ul class="apv-safe" id="apvSafe"></ul>
+      <div class="apv-actions">
+        <button class="apv-btn reject" onclick="decideFromModal('rejected', 0)">拒绝</button>
+        <button class="apv-btn" onclick="decideFromModal('approved', 0)">批准一次</button>
+        <button class="apv-btn primary" id="apvTrustBtn" onclick="decideFromModal('approved', 30)">批准并信任本对话 30 分钟</button>
+      </div>
+      <div class="apv-foot" id="apvFoot"></div>
     </div>
   </div>
 
@@ -713,6 +813,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       lastRenderKey = '';
       waitingReply = false;
       renderSessionList();
+      if (window.matchMedia('(max-width: 768px)').matches) document.body.classList.add('sidebar-collapsed');
       await loadHistory(true);
     }
 
@@ -837,6 +938,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
           data.messages.length,
           data.messages[data.messages.length - 1]?.id,
           data.messages.map(m => m.feedback || '').join(','),
+          data.messages.map(m => m.approvalStatus || '').join(','),
           data.pendingCount,
           waitingReply
         ]);
@@ -887,6 +989,7 @@ export const USER_UI_HTML = `<!DOCTYPE html>
             \`;
           }
           const isUrgent = m.title && m.title.includes('🚨');
+          if (m.approvalId) return approvalCardHtml(m);
           const showTitle = m.title && m.title !== '🤖 Personal Agent';
           const approvalHtml = m.approvalId && m.approvalStatus === 'pending'
             ? \`<div class="approval-bar">
@@ -1076,6 +1179,176 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       });
       await loadHistory(true);
     }
+
+    // ===== Approval popup =====
+    var NL = String.fromCharCode(10);
+    var approvalItems = [];
+    var approvalTrust = [];
+    var activeApprovalId = null;
+    var approvalBusy = false;
+    var dismissedApprovals = {};
+    try { dismissedApprovals = JSON.parse(sessionStorage.getItem('dismissed_approvals') || '{}'); } catch (e) {}
+
+    function saveDismissed() {
+      try { sessionStorage.setItem('dismissed_approvals', JSON.stringify(dismissedApprovals)); } catch (e) {}
+    }
+
+    function approvalCardHtml(m) {
+      var title = m.approvalSummary || m.title || '需要审批';
+      var time = '<div class="msg-time">' + formatTime(m.createdAt) + '</div>';
+      if (m.approvalStatus === 'pending') {
+        return '<div class="msg-row agent"><div class="apv-card pending"><span>⏳</span>'
+          + '<span class="apv-card-text"><b>等待你审批</b> · ' + esc(title) + '</span>'
+          + '<button class="apv-btn primary" data-apv="' + esc(m.approvalId) + '" onclick="openApprovalById(this.dataset.apv)">查看并审批</button></div>' + time + '</div>';
+      }
+      var label = m.approvalStatus === 'approved' ? '✅ 已批准'
+        : m.approvalStatus === 'rejected' ? '🚫 已拒绝' : 'ℹ️ 已处理';
+      return '<div class="msg-row agent"><div class="apv-card done"><span class="apv-card-text">'
+        + label + ' · ' + esc(title) + '</span></div>' + time + '</div>';
+    }
+
+    function approvalCommandText(a) {
+      var args = a.args || {};
+      if (typeof args.command === 'string') return args.command.split(' && ').join(' &&' + NL + '  ');
+      if (args.tool && Array.isArray(args.args)) return args.tool + ' ' + args.args.join(' ');
+      return JSON.stringify(args, null, 2);
+    }
+
+    function approvalSessionLabel(a) {
+      if (!a.sessionId || a.sessionId === 'main') return '主对话';
+      var s = cachedSessions.find(function (x) { return x.id === a.sessionId; });
+      return s ? s.title : '另一个对话';
+    }
+
+    function openApproval(a) {
+      activeApprovalId = a.id;
+      var isShell = a.toolName === 'run_shell';
+      document.getElementById('apvTitle').textContent = a.summary || ('请求执行 ' + a.toolName);
+      document.getElementById('apvMeta').textContent = '来自：' + approvalSessionLabel(a) + ' · ' + formatTime(a.createdAt);
+      document.getElementById('apvCodeLabel').textContent = isShell ? '将在隔离工作区执行的命令' : '将执行的操作：' + a.toolName;
+      document.getElementById('apvCode').textContent = approvalCommandText(a);
+      var safe = document.getElementById('apvSafe');
+      safe.innerHTML = isShell
+        ? '<li>🛡️ 在隔离工作区 workspace/ 内运行，最长 30 秒</li><li>🔑 环境变量已脱敏，脚本拿不到 API 密钥</li><li>🚫 sudo / .env / 系统凭证等命令已被系统屏蔽</li>'
+        : '<li>⚠️ 这是有外部副作用的操作，每次都需要你单独确认</li>';
+      var trustBtn = document.getElementById('apvTrustBtn');
+      trustBtn.style.display = a.trustable ? '' : 'none';
+      document.getElementById('apvFoot').textContent = a.trustable
+        ? '选「信任本对话」后，30 分钟内这个对话里的 Shell 命令不再弹窗，但仍受上述限制，每条都会留存记录，可随时在顶部撤销。'
+        : '';
+      refreshApprovalCount();
+      document.getElementById('approvalModal').classList.add('open');
+    }
+
+    function refreshApprovalCount() {
+      var idx = approvalItems.findIndex(function (x) { return x.id === activeApprovalId; });
+      document.getElementById('apvCount').textContent = approvalItems.length > 1
+        ? (idx + 1) + ' / ' + approvalItems.length + ' 项待审批' : '';
+    }
+
+    function closeApprovalModal() {
+      document.getElementById('approvalModal').classList.remove('open');
+      activeApprovalId = null;
+    }
+
+    function dismissApproval() {
+      if (activeApprovalId) { dismissedApprovals[activeApprovalId] = Date.now(); saveDismissed(); }
+      closeApprovalModal();
+      updateApprovalBadge();
+    }
+
+    function openApprovalById(id) {
+      var a = approvalItems.find(function (x) { return x.id === id; });
+      if (!a) return;
+      delete dismissedApprovals[id]; saveDismissed();
+      openApproval(a);
+    }
+
+    function openFirstApproval() {
+      if (approvalItems.length) openApprovalById(approvalItems[0].id);
+    }
+
+    async function decideFromModal(decision, trustMinutes) {
+      if (!activeApprovalId || approvalBusy) return;
+      approvalBusy = true;
+      var id = activeApprovalId;
+      closeApprovalModal();
+      waitingReply = decision === 'approved';
+      try {
+        await fetch('/api/v1/approvals/' + encodeURIComponent(id), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision: decision, trustMinutes: trustMinutes || 0 })
+        });
+        approvalItems = approvalItems.filter(function (x) { return x.id !== id; });
+      } finally {
+        approvalBusy = false;
+      }
+      lastRenderKey = '';
+      await pollApprovals();
+      await loadHistory(true);
+    }
+
+    function updateApprovalBadge() {
+      var badge = document.getElementById('approvalBadge');
+      if (!badge) return;
+      var n = approvalItems.length;
+      badge.textContent = '🔔 待审批 ' + n;
+      badge.classList.toggle('show', n > 0);
+    }
+
+    function renderTrustChip() {
+      var chip = document.getElementById('trustChip');
+      if (!chip) return;
+      var t = approvalTrust.find(function (x) { return x.sessionKey === currentSessionId && x.toolName === 'run_shell'; });
+      if (!t) { chip.classList.remove('show'); return; }
+      var mins = Math.max(1, Math.round((new Date(t.expiresAt).getTime() - Date.now()) / 60000));
+      chip.textContent = '🔓 本对话免审批 ' + mins + ' 分钟 · 撤销';
+      chip.classList.add('show');
+    }
+
+    async function revokeTrust() {
+      await fetch('/api/v1/approval-trust/' + encodeURIComponent(currentSessionId), { method: 'DELETE' });
+      await pollApprovals();
+    }
+
+    async function pollApprovals() {
+      try {
+        var res = await fetch('/api/v1/approvals');
+        var data = await res.json();
+        approvalItems = data.items || [];
+        approvalTrust = data.trust || [];
+        renderTrustChip();
+        updateApprovalBadge();
+        var open = document.getElementById('approvalModal').classList.contains('open');
+        if (open) {
+          // decided somewhere else (Feishu / WeChat / another tab): close the stale popup
+          if (!approvalItems.some(function (a) { return a.id === activeApprovalId; })) closeApprovalModal();
+          else refreshApprovalCount();
+          return;
+        }
+        var next = approvalItems.find(function (a) { return !dismissedApprovals[a.id]; });
+        if (next && !approvalBusy) openApproval(next);
+      } catch (e) {}
+    }
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && document.getElementById('approvalModal').classList.contains('open')) dismissApproval();
+      if (e.key === 'Escape') closeMoreMenu();
+    });
+
+    function toggleMoreMenu(ev) {
+      ev.stopPropagation();
+      document.getElementById('moreMenu').classList.toggle('open');
+    }
+    function closeMoreMenu() {
+      var m = document.getElementById('moreMenu');
+      if (m) m.classList.remove('open');
+    }
+    document.addEventListener('click', function (e) {
+      var m = document.getElementById('moreMenu');
+      if (m && m.classList.contains('open') && !m.contains(e.target)) closeMoreMenu();
+    });
 
     const CONNECTOR_CATALOG = [
       // 消息
@@ -1669,6 +1942,10 @@ export const USER_UI_HTML = `<!DOCTYPE html>
     loadModels();
     loadHistory(true);
     setInterval(() => loadHistory(false), 2000);
+    // Narrow screens: the sidebar is an overlay drawer, so start it closed (otherwise it covers its own toggle)
+    if (window.matchMedia('(max-width: 768px)').matches) document.body.classList.add('sidebar-collapsed');
+    pollApprovals();
+    setInterval(pollApprovals, 2500);
     setInterval(() => { if (!isStreaming) loadSessions(); }, 6000);
 
     async function openSettings() {

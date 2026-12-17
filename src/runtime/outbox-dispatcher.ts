@@ -74,12 +74,12 @@ export class OutboxDispatcher {
         : this.quietHours;
       const quiet = isWithinQuietHours(now, effectiveQuiet);
       const pending = quiet
-        ? this.db.getPendingOutbox('immediate')
-        : this.db.getPendingOutbox();
+        ? this.db.getPendingOutbox('immediate', now.toISOString())
+        : this.db.getPendingOutbox(undefined, now.toISOString());
 
       for (const item of pending) {
-        await this.deliver(item);
-        sentCount++;
+        // Only count messages that were actually delivered; failures are re-queued with backoff
+        if (await this.deliver(item, now)) sentCount++;
       }
     } finally {
       this.flushing = false;
@@ -87,7 +87,7 @@ export class OutboxDispatcher {
     return sentCount;
   }
 
-  private async deliver(item: OutboxRow) {
+  private async deliver(item: OutboxRow, now = new Date()): Promise<boolean> {
     const adapter = this.channels.get(item.channel);
     if (!adapter) {
       log.warn(`No channel adapter registered for "${item.channel}", logging to console`, {
@@ -95,23 +95,80 @@ export class OutboxDispatcher {
       });
       console.log(`\n=== [OUTBOX:${item.channel}] ${item.title} ===\n${item.body}\n`);
       this.db.markOutboxSent(item.id);
-      return;
+      return true;
     }
 
     try {
       const cardMeta = item.card_meta ? (JSON.parse(item.card_meta) as Record<string, unknown>) : undefined;
-      await adapter.send({
+      const result = await adapter.send({
         chatId: item.chat_id ?? undefined,
         title: item.title,
         body: item.body,
         cardMeta,
       });
-      this.db.markOutboxSent(item.id);
+      this.db.markOutboxSent(item.id, result?.messageId);
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.db.markOutboxFailed(item.id, msg);
-      log.error('Outbox delivery failed', { id: item.id, channel: item.channel, error: msg });
+      const outcome = this.db.markOutboxFailed(item.id, msg, 5, now);
+      if (outcome.action === 'retry') {
+        log.warn('Outbox delivery failed, will retry', {
+          id: item.id,
+          channel: item.channel,
+          attempt: outcome.attempts,
+          nextRetryAt: outcome.nextRetryAt,
+          error: msg,
+        });
+      } else {
+        log.error('Outbox delivery failed permanently on this channel', {
+          id: item.id,
+          channel: item.channel,
+          attempts: outcome.attempts,
+          error: msg,
+        });
+        this.failover(item, msg);
+      }
+      return false;
     }
+  }
+
+  /**
+   * Retries exhausted on one channel. Don't silently drop the message: re-route it to another channel
+   * that is actually live (so the user still gets it on WeChat / Feishu / Telegram). If no other live
+   * channel is left, it stays `failed` with the error attached — the web UI always shows it.
+   */
+  private failover(item: OutboxRow, error: string) {
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = item.card_meta ? (JSON.parse(item.card_meta) as Record<string, unknown>) : {};
+    } catch {
+      meta = {};
+    }
+    // Housekeeping cards (e.g. "merged" patches of an ack card) aren't worth broadcasting elsewhere
+    if (meta.kind === 'merge_ack') return;
+
+    const tried = new Set<string>(Array.isArray(meta.triedChannels) ? (meta.triedChannels as string[]) : []);
+    tried.add(item.channel);
+
+    const next = [...this.channels.entries()].find(
+      ([name, adapter]) => !tried.has(name) && adapter.isLive?.() === true
+    );
+    if (!next) {
+      log.error('No other live channel to fail over to; message stays visible in the web UI only', {
+        id: item.id,
+        tried: [...tried],
+      });
+      return;
+    }
+
+    this.db.rerouteOutbox({
+      id: item.id,
+      toChannel: next[0],
+      triedChannels: [...tried],
+      fromChannel: item.channel,
+      error,
+    });
+    log.warn(`Outbox message failed over from ${item.channel} to ${next[0]}`, { id: item.id });
   }
 
   stop() {

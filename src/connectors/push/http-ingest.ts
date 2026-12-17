@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { AgentDatabase } from '../../db/index.js';
+import { AgentDatabase } from '../../db/index.js';
 import type { MemoryStore } from '../../core/memory.js';
 import type { SkillRegistry } from '../../core/skills.js';
 import type { ModelRouter } from '../../core/llm.js';
@@ -42,6 +42,12 @@ import { loadRuntimeSettings, saveRuntimeSettings, type RuntimeSettings } from '
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('http-ingest');
+
+/** Agent-written reasons look like "目的（策略说明）": split them so the popup can show each part properly. */
+export function splitApprovalReason(reason: string): { summary: string; policyNote: string } {
+  const m = reason.match(/^([\s\S]*?)（([^（）]*)）$/);
+  return m ? { summary: m[1].trim(), policyNote: m[2].trim() } : { summary: reason.trim(), policyNote: '' };
+}
 
 const IngestPayloadSchema = z.object({
   sourceType: z
@@ -239,7 +245,7 @@ export class HttpIngestServer {
         const isMain = sessionId === 'main';
         const inbox = this.db.listAllInboxEvents(120);
         const outbox = this.db.listRecentOutbox(120);
-        const approvals = new Map(this.db.listApprovals(30).map((a) => [a.id, a.status]));
+        const approvals = new Map(this.db.listApprovals(30).map((a) => [a.id, a]));
         const fbMap = this.db.listFeedbackMap();
 
         const userMsgs = inbox
@@ -261,6 +267,7 @@ export class HttpIngestServer {
           .filter(
             (o) =>
               !o.title.includes('Watchdog') &&
+              !o.card_meta?.includes('"hidden":true') &&
               (isMain ? !o.session_id : o.session_id === sessionId)
           )
           .map((o) => {
@@ -274,7 +281,11 @@ export class HttpIngestServer {
               content: o.body,
               createdAt: o.created_at,
               approvalId,
-              approvalStatus: approvalId ? approvals.get(approvalId) : undefined,
+              approvalStatus: approvalId ? approvals.get(approvalId)?.status : undefined,
+              approvalSummary: approvalId
+                ? splitApprovalReason(approvals.get(approvalId)?.reason ?? '').summary
+                : undefined,
+              approvalTool: approvalId ? approvals.get(approvalId)?.tool_name : undefined,
               feedback: fbMap.get(o.id) ?? null,
             };
           });
@@ -805,11 +816,67 @@ export class HttpIngestServer {
         return;
       }
 
+      // === Pending approvals for the in-app approval popup ===
+      if (req.method === 'GET' && pathname === '/api/v1/approvals') {
+        const items = this.db.listPendingApprovals().map((r) => {
+          let args: unknown = {};
+          let snap: { sessionId?: string } = {};
+          try {
+            args = JSON.parse(r.tool_args);
+          } catch {
+            // keep {}
+          }
+          try {
+            snap = JSON.parse(r.context_snapshot) as { sessionId?: string };
+          } catch {
+            // keep {}
+          }
+          const { summary, policyNote } = splitApprovalReason(r.reason);
+          return {
+            id: r.id,
+            toolName: r.tool_name,
+            args,
+            summary,
+            policyNote,
+            createdAt: r.created_at,
+            sessionId: snap.sessionId && snap.sessionId !== 'main' ? snap.sessionId : 'main',
+            trustable: AgentDatabase.TRUSTABLE_TOOLS.has(r.tool_name),
+          };
+        });
+        this.sendJson(res, 200, { items, trust: this.db.listActiveApprovalTrust() });
+        return;
+      }
+
+      // === Revoke a conversation's trust window ===
+      if (req.method === 'DELETE' && pathname.startsWith('/api/v1/approval-trust/')) {
+        const key = decodeURIComponent(pathname.slice('/api/v1/approval-trust/'.length));
+        this.sendJson(res, 200, { ok: true, revoked: this.db.revokeApprovalTrust(key) });
+        return;
+      }
+
       // === Web Approval Decision ===
       if (req.method === 'POST' && pathname.startsWith('/api/v1/approvals/')) {
         const approvalId = decodeURIComponent(pathname.slice('/api/v1/approvals/'.length));
-        const body = (await this.readJsonBody(req)) as { decision?: string };
+        const body = (await this.readJsonBody(req)) as { decision?: string; trustMinutes?: number };
         const decision = body.decision === 'approved' ? 'approved' : 'rejected';
+
+        // "Approve and trust this conversation": opt-in, time-boxed, run_shell only (never external side effects)
+        let trustUntil: string | null = null;
+        const trustMinutes = Number(body.trustMinutes);
+        if (decision === 'approved' && Number.isFinite(trustMinutes) && trustMinutes > 0) {
+          const row = this.db.getApproval(approvalId);
+          if (row && row.status === 'pending') {
+            let sessionKey = 'main';
+            try {
+              const snap = JSON.parse(row.context_snapshot) as { sessionId?: string };
+              if (snap.sessionId) sessionKey = snap.sessionId;
+            } catch {
+              // default main
+            }
+            trustUntil = this.db.grantApprovalTrust(sessionKey, row.tool_name, trustMinutes)?.expiresAt ?? null;
+          }
+        }
+
         this.db.enqueueEvent({
           idempotencyKey: `web-approval:${approvalId}:${decision}`,
           sourceType: 'approval_callback',
@@ -819,7 +886,7 @@ export class HttpIngestServer {
           rawMeta: { approvalId, decision },
         });
         this.onEventEnqueued();
-        this.sendJson(res, 200, { ok: true });
+        this.sendJson(res, 200, { ok: true, trustUntil });
         return;
       }
 
