@@ -23,6 +23,7 @@ import {
   writeWorkspaceFile,
 } from '../tools/workspace-tools.js';
 import { extractExpressInfo } from '../connectors/pull/express.js';
+import { DoomLoopGuard, resolveStepBudget } from './step-budget.js';
 import {
   evaluateAgentMailAutoReplyPolicy,
   extractEmailAddress,
@@ -1029,6 +1030,8 @@ export class AgentHarness {
     turnCount?: number;
     sessionId?: string;
     startedAtMs?: number;
+    maxSteps?: number;
+    budgetLabel?: string;
   }): string {
     const usage = this.db.getUsageSummaryToday();
     const fb = this.db.getFeedbackStats();
@@ -1042,6 +1045,9 @@ export class AgentHarness {
       `## 实时计量器（Meter）`,
       `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（游标后未压缩 ${opts.turnCount} 条消息）` : ''}`,
       `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
+      opts?.maxSteps
+        ? `- 步数预算（${opts.budgetLabel || '默认'}）：最多 ${opts.maxSteps} 步工具调用（严禁重复调用相同工具与参数；接近上限时立即停止调工具并总结回复）`
+        : '',
       `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${low} / ${high} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
       `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
       fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
@@ -1575,6 +1581,7 @@ export class AgentHarness {
       messages.reduce((n, m) => n + m.content.length, 0);
 
     try {
+      const budget = resolveStepBudget({ sourceType: 'web_message' });
       const systemPrompt = [
         ...baseSystemParts,
         this.buildMeterContext({
@@ -1582,41 +1589,64 @@ export class AgentHarness {
           turnCount: recentTurns.length,
           sessionId: effectiveSessionId,
           startedAtMs,
+          maxSteps: budget.maxSteps,
+          budgetLabel: budget.label,
         }),
       ].join('\n\n');
 
       const consumeStream = async (modelName: string) => {
+        const doomGuard = new DoomLoopGuard(3);
+        const ac = new AbortController();
+        let doomTripped = false;
+
         const result = streamText({
           model: this.router.getModelByName(modelName),
           system: systemPrompt,
           messages,
           tools,
-          maxSteps: 8,
+          maxSteps: budget.maxSteps,
+          abortSignal: ac.signal,
         });
 
         let textOut = '';
         const toolSummaries: string[] = [];
-        for await (const part of result.fullStream) {
-          if (part.type === 'text-delta') {
-            textOut += part.textDelta;
-            emit('delta', { text: part.textDelta });
-          } else if (part.type === 'reasoning') {
-            emit('reasoning', { text: part.textDelta });
-          } else if (part.type === 'tool-call') {
-            emit('tool', { name: part.toolName, status: 'calling' });
-          } else if (part.type === 'tool-result') {
-            emit('tool', { name: part.toolName, status: 'done' });
-            const rawRes =
-              typeof part.result === 'string' ? part.result : JSON.stringify(part.result ?? '');
-            toolSummaries.push(`[工具 ${part.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
-          } else if (part.type === 'error') {
-            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        try {
+          for await (const part of result.fullStream) {
+            if (part.type === 'text-delta') {
+              textOut += part.textDelta;
+              emit('delta', { text: part.textDelta });
+            } else if (part.type === 'reasoning') {
+              emit('reasoning', { text: part.textDelta });
+            } else if (part.type === 'tool-call') {
+              emit('tool', { name: part.toolName, status: 'calling' });
+              const check = doomGuard.record(part.toolName, part.args);
+              if (check.tripped) {
+                doomTripped = true;
+                log.warn('Doom-loop guard tripped in streamWebChat; switching to final synthesis', {
+                  signature: check.signature,
+                  count: check.count,
+                });
+                ac.abort();
+                break;
+              }
+            } else if (part.type === 'tool-result') {
+              emit('tool', { name: part.toolName, status: 'done' });
+              const rawRes =
+                typeof part.result === 'string' ? part.result : JSON.stringify(part.result ?? '');
+              toolSummaries.push(`[工具 ${part.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
+            } else if (part.type === 'error') {
+              throw part.error instanceof Error ? part.error : new Error(String(part.error));
+            }
           }
+        } catch (streamErr) {
+          if (!doomTripped) throw streamErr;
         }
-        let usage = await result.usage;
+        let usage = doomTripped
+          ? { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+          : await result.usage;
 
-        // If the model spent all maxSteps calling tools and emitted no final text,
-        // run a 1-step synthesis pass without tools so the user never sees a blank "已完成处理。"
+        // If the model spent all maxSteps or tripped doom-loop guard without final text,
+        // run a 1-step synthesis pass without tools so the user always gets a real answer.
         if (!textOut.trim() && !deferredApprovalId && !proactivelyNotified && toolSummaries.length > 0) {
           const synth = streamText({
             model: this.router.getModelByName(modelName),
@@ -1793,6 +1823,14 @@ export class AgentHarness {
       const contextChars =
         baseSystemParts.reduce((n, s) => n + s.length, 0) +
         messages.reduce((n, m) => n + m.content.length, 0);
+      const isDigest =
+        /digest/i.test(String(params.event.source_type)) ||
+        /digest/i.test(params.event.source_id || '');
+      const budget = resolveStepBudget({
+        sourceType: params.event.source_type,
+        autonomousMode: params.autonomousMode,
+        isDigest,
+      });
       const systemPrompt = [
         ...baseSystemParts,
         this.buildMeterContext({
@@ -1800,19 +1838,89 @@ export class AgentHarness {
           turnCount: recentTurns.length,
           sessionId: effectiveSessionId,
           startedAtMs,
+          maxSteps: budget.maxSteps,
+          budgetLabel: budget.label,
         }),
       ].join('\n\n');
+
+      const runWithBudget = async (modelName: string) => {
+        const doomGuard = new DoomLoopGuard(3);
+        const ac = new AbortController();
+        const toolSummaries: string[] = [];
+        let doomTripped = false;
+        let out: { text: string; usage?: { promptTokens?: number; completionTokens?: number } };
+
+        try {
+          const r = await generateText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages,
+            tools,
+            maxSteps: budget.maxSteps,
+            abortSignal: ac.signal,
+            onStepFinish: (step) => {
+              for (const tc of step.toolCalls ?? []) {
+                const check = doomGuard.record(tc.toolName, tc.args);
+                if (check.tripped) {
+                  doomTripped = true;
+                  log.warn('Doom-loop guard tripped in runAgentLoop; switching to final synthesis', {
+                    signature: check.signature,
+                    count: check.count,
+                  });
+                  ac.abort();
+                  break;
+                }
+              }
+              for (const tr of step.toolResults ?? []) {
+                const rawRes =
+                  typeof tr.result === 'string' ? tr.result : JSON.stringify(tr.result ?? '');
+                toolSummaries.push(`[工具 ${tr.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
+              }
+            },
+          });
+          out = { text: r.text, usage: r.usage };
+        } catch (err) {
+          if (!doomTripped) throw err;
+          out = { text: '', usage: { promptTokens: 0, completionTokens: 0 } };
+        }
+
+        if (
+          !out.text.trim() &&
+          !deferredApprovalId &&
+          !proactivelyNotified &&
+          toolSummaries.length > 0 &&
+          (!params.autonomousMode || params.urgency === 'immediate')
+        ) {
+          const synth = await generateText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content:
+                  `以下是你刚才调用工具获取到的完整结果，请不要再调用工具，直接用简洁清晰的中文输出最终结论：\n\n` +
+                  toolSummaries.join('\n\n').slice(0, 12000),
+              },
+            ],
+            maxSteps: 1,
+          });
+          out = {
+            text: synth.text,
+            usage: {
+              promptTokens: (out.usage?.promptTokens ?? 0) + (synth.usage?.promptTokens ?? 0),
+              completionTokens:
+                (out.usage?.completionTokens ?? 0) + (synth.usage?.completionTokens ?? 0),
+            },
+          };
+        }
+        return out;
+      };
 
       const primaryModel = this.router.getModelName('smart');
       let result;
       try {
-        result = await generateText({
-          model: this.router.getModelByName(primaryModel),
-          system: systemPrompt,
-          messages,
-          tools,
-          maxSteps: 6,
-        });
+        result = await runWithBudget(primaryModel);
       } catch (primaryErr) {
         const fallbackModel = isTransientUpstreamError(primaryErr)
           ? this.router.getFallbackModelName(primaryModel)
@@ -1822,13 +1930,7 @@ export class AgentHarness {
           `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
           { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
         );
-        result = await generateText({
-          model: this.router.getModelByName(fallbackModel),
-          system: systemPrompt,
-          messages,
-          tools,
-          maxSteps: 6,
-        });
+        result = await runWithBudget(fallbackModel);
       }
 
       this.noteModelSuccess(this.router.getModelName('smart'));
