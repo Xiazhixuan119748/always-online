@@ -1190,7 +1190,8 @@ export class AgentHarness {
         },
       }),
       write_memory: tool({
-        description: '写入或追加内容到 memory/ 目录下的记忆文件（如更新用户兴趣画像或记录长期笔记）',
+        description:
+          '写入或追加长期记忆（路径相对 memory/ 目录，如 PROFILE.md 或 TOPICS/reading-list.md，勿加 memory/ 前缀）。严禁为每篇新闻/文章单独新建 TOPICS/xxx.md 文件！阅读笔记与文章摘要统一精简追加到 TOPICS/reading-list.md；仅在更新用户画像或极少数核心长期主题时写入。',
         parameters: z.object({
           path: z.string(),
           content: z.string(),
@@ -1590,10 +1591,11 @@ export class AgentHarness {
           system: systemPrompt,
           messages,
           tools,
-          maxSteps: 6,
+          maxSteps: 8,
         });
 
         let textOut = '';
+        const toolSummaries: string[] = [];
         for await (const part of result.fullStream) {
           if (part.type === 'text-delta') {
             textOut += part.textDelta;
@@ -1604,11 +1606,48 @@ export class AgentHarness {
             emit('tool', { name: part.toolName, status: 'calling' });
           } else if (part.type === 'tool-result') {
             emit('tool', { name: part.toolName, status: 'done' });
+            const rawRes =
+              typeof part.result === 'string' ? part.result : JSON.stringify(part.result ?? '');
+            toolSummaries.push(`[工具 ${part.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
           } else if (part.type === 'error') {
             throw part.error instanceof Error ? part.error : new Error(String(part.error));
           }
         }
-        const usage = await result.usage;
+        let usage = await result.usage;
+
+        // If the model spent all maxSteps calling tools and emitted no final text,
+        // run a 1-step synthesis pass without tools so the user never sees a blank "已完成处理。"
+        if (!textOut.trim() && !deferredApprovalId && !proactivelyNotified && toolSummaries.length > 0) {
+          const synth = streamText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content:
+                  `以下是你刚才调用工具获取到的完整结果，请不要再调用工具，直接用简洁清晰的中文回复用户刚才的问题：\n\n` +
+                  toolSummaries.join('\n\n').slice(0, 12000),
+              },
+            ],
+            maxSteps: 1,
+          });
+          for await (const part of synth.fullStream) {
+            if (part.type === 'text-delta') {
+              textOut += part.textDelta;
+              emit('delta', { text: part.textDelta });
+            } else if (part.type === 'reasoning') {
+              emit('reasoning', { text: part.textDelta });
+            }
+          }
+          const synthUsage = await synth.usage;
+          usage = {
+            promptTokens: (usage?.promptTokens ?? 0) + (synthUsage?.promptTokens ?? 0),
+            completionTokens: (usage?.completionTokens ?? 0) + (synthUsage?.completionTokens ?? 0),
+            totalTokens: (usage?.totalTokens ?? 0) + (synthUsage?.totalTokens ?? 0),
+          };
+        }
+
         return { fullText: textOut, usage };
       };
 

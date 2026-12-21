@@ -16,8 +16,15 @@ export class MemoryStore {
     }
   }
 
+  private normalizeRelPath(relPath: string): string {
+    return relPath
+      .trim()
+      .replace(/^(\.\/|\/)+/, '')
+      .replace(/^(memory\/)+/i, '');
+  }
+
   private resolveSafe(relPath: string): string {
-    const normalized = relPath.replace(/^\/+/, '');
+    const normalized = this.normalizeRelPath(relPath);
     const root = path.resolve(this.memoryDir);
     const full = path.resolve(root, normalized);
     const relative = path.relative(root, full);
@@ -34,7 +41,8 @@ export class MemoryStore {
   }
 
   writeFile(relPath: string, content: string, mode: 'overwrite' | 'append' = 'overwrite'): string {
-    const full = this.resolveSafe(relPath);
+    const normalized = this.normalizeRelPath(relPath);
+    const full = this.resolveSafe(normalized);
     const dir = path.dirname(full);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -44,7 +52,7 @@ export class MemoryStore {
     } else {
       fs.writeFileSync(full, content, 'utf-8');
     }
-    return relPath;
+    return normalized;
   }
 
   listFiles(subDir = ''): string[] {
