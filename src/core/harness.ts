@@ -23,6 +23,7 @@ import {
   writeWorkspaceFile,
 } from '../tools/workspace-tools.js';
 import { extractExpressInfo } from '../connectors/pull/express.js';
+import { DoomLoopGuard, resolveStepBudget } from './step-budget.js';
 import {
   evaluateAgentMailAutoReplyPolicy,
   extractEmailAddress,
@@ -32,6 +33,8 @@ import {
 } from '../tools/agent-mail-reply.js';
 import { loadRuntimeSettings } from './settings.js';
 import { createLogger } from '../utils/logger.js';
+import { cleanSessionTitle } from '../utils/relatedness.js';
+import { classifyModelError, type ModelErrorInfo } from './model-health.js';
 
 const log = createLogger('harness');
 
@@ -221,6 +224,95 @@ export class AgentHarness {
     private readonly onEventEnqueued?: () => void
   ) {}
 
+  /**
+   * Proactive events (RSS / email / timers / digest) must not pile into the main chat.
+   * If the event is topically related to a recent auto conversation it joins it, otherwise it opens a new one.
+   * Zero-Token keyword heuristic — see utils/relatedness.ts.
+   */
+  private routeProactiveEvent(
+    event: InboxEvent,
+    opts: { title?: string; sourceKey?: string; burstMs?: number } = {}
+  ): { sessionId: string; created: boolean } {
+    if (event.session_id) return { sessionId: event.session_id, created: false };
+
+    const sourceKey = opts.sourceKey ?? `${event.source_type}:${event.source_id}`;
+    const text = [event.title, event.sender ?? '', event.content.slice(0, 800)].join(' ');
+    const related = this.db.findRelatedAutoSession({ sourceKey, text, burstMs: opts.burstMs });
+
+    let sessionId: string;
+    let created = false;
+    if (related) {
+      sessionId = related;
+      this.db.appendSessionTopic(sessionId, text.slice(0, 400));
+    } else {
+      sessionId = this.db.createAutoSession({
+        title: cleanSessionTitle(opts.title ?? event.title),
+        sourceKey,
+        topicText: text,
+      }).id;
+      created = true;
+    }
+    this.db.assignEventSession(event.id, sessionId);
+    event.session_id = sessionId;
+    return { sessionId, created };
+  }
+
+  /** Which channel an inbound event came from (replies go back there). Web messages are in-app only. */
+  private channelOfEvent(event: InboxEvent, meta: Record<string, unknown>): string {
+    if (event.source_type === 'web_message' || event.source_id === 'web-dashboard') return 'web';
+    if (typeof meta.channel === 'string' && meta.channel) return meta.channel;
+    if (event.source_type === 'telegram_message') return 'telegram';
+    if (event.source_type === 'wechat_message') return 'wechat';
+    return 'feishu';
+  }
+
+  /**
+   * A model outage is worth telling the user about on EVERY live channel — once per outage, not once per
+   * failed event (25 RSS items failing at once must not send 25 alerts). Errors that aren't the model's
+   * fault (a tool timing out, a bug) return kind 'other' and are never broadcast.
+   */
+  private reportModelFailure(err: unknown, model: string): { info: ModelErrorInfo; alerted: boolean } {
+    const info = classifyModelError(err);
+    if (info.kind === 'other') return { info, alerted: false };
+
+    this.db.openIncident(`incident:model:${model}`, info.kind);
+    const gate = this.db.throttleAlert(`model:${model}:${info.kind}`, info.cooldownMs);
+    if (!gate.send) return { info, alerted: false };
+
+    const cooldownH = Math.round(info.cooldownMs / 3_600_000);
+    const raw = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+    this.db.enqueueOutbox({
+      urgency: 'immediate',
+      title: `🔴 模型不可用：${model}`,
+      body: [
+        `**原因**：${info.label}`,
+        `**影响**：依赖该模型的对话、简报和主动处理都会失败（失败的事件会自动重试）`,
+        `**建议**：${info.hint}`,
+        `\n原始错误：\`${raw}\``,
+        `> 同类错误 ${cooldownH} 小时内不再重复提醒，恢复后会通知你。${
+          gate.suppressedSinceLast ? `（上次提醒后又发生了 ${gate.suppressedSinceLast} 次）` : ''
+        }`,
+      ].join('\n'),
+      broadcast: true,
+    });
+    return { info, alerted: true };
+  }
+
+  private noteModelSuccess(model: string) {
+    if (!this.db.closeIncident(`incident:model:${model}`)) return;
+    this.db.enqueueOutbox({
+      urgency: 'immediate',
+      title: `🟢 模型已恢复：${model}`,
+      body: '该模型又能正常工作了，排队重试中的事件会自动继续处理。',
+      broadcast: true,
+    });
+  }
+
+  /** `main` is stored as session-less rows; every other conversation keeps its id. */
+  private outboxSession(sessionId?: string | null): string | undefined {
+    return sessionId && sessionId !== 'main' ? sessionId : undefined;
+  }
+
   async handleEvent(event: InboxEvent): Promise<void> {
     if (
       event.source_type === 'feishu_message' ||
@@ -255,7 +347,7 @@ export class AgentHarness {
       this.db.updateEventTriage(event.id, priority, isUrgent ? 95 : 65, '规则兜底初筛（未配置 LLM Key）');
       if (priority === 'P0') {
         this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
+          broadcast: true,
           urgency: 'immediate',
           title: `🚨 [P0] ${event.title}`,
           body: `${event.content.slice(0, 600)}${event.url ? `\n\n[查看原文](${event.url})` : ''}`,
@@ -309,6 +401,7 @@ export class AgentHarness {
         });
       }
 
+      this.noteModelSuccess(fastModel);
       const { priority, score, reason, shortSummary, needsAutonomousAction, actionHint } =
         result.object;
       const nextStatus = priority === 'P2' ? 'done' : 'triaged';
@@ -339,6 +432,7 @@ export class AgentHarness {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.reportModelFailure(err, fastModel);
 
       // Level-2 degradation: both fast & smart models failed -> 0-Token urgent rule fallback
       const urgentFallback = evaluateZeroTokenUrgentFallback(event);
@@ -346,7 +440,7 @@ export class AgentHarness {
         const reason = `${urgentFallback.reason}（双模型不可用，已启用 0-Token 紧急兜底）`;
         this.db.updateEventTriage(event.id, 'P0', urgentFallback.score ?? 90, reason, 'done');
         this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
+          broadcast: true,
           urgency: 'immediate',
           title: `🚨 [0-Token 兜底告警] ${event.title}`,
           body: `${event.content.slice(0, 600)}\n\n> ⚠️ ${reason}`,
@@ -367,18 +461,27 @@ export class AgentHarness {
       });
 
       if (outcome.action === 'dlq') {
-        this.db.enqueueOutbox({
-          chatId: this.defaultChatId,
-          urgency: 'immediate',
-          title: `⚠️ 死信队列（DLQ）告警：事件处理彻底失败`,
-          body: [
-            `- **事件标题**：${event.title}`,
-            `- **来源**：\`${event.source_type}:${event.source_id}\``,
-            `- **重试次数**：已达上限（3 次）`,
-            `- **最后错误**：\`${msg.slice(0, 300)}\``,
-            `\n请前往 \`/admin\` 监控大盘查看死信队列并排查上游模型或数据源状态。`,
-          ].join('\n'),
-        });
+        // Many events usually die together (e.g. model outage): one broadcast per 30 min, not one per event
+        const gate = this.db.throttleAlert('dlq', 30 * 60_000);
+        if (gate.send) {
+          this.db.enqueueOutbox({
+            broadcast: true,
+            urgency: 'immediate',
+            title: `⚠️ 死信队列（DLQ）告警：事件处理彻底失败`,
+            body: [
+              `- **事件标题**：${event.title}`,
+              `- **来源**：\`${event.source_type}:${event.source_id}\``,
+              `- **重试次数**：已达上限（${maxRetries} 次）`,
+              `- **最后错误**：\`${msg.slice(0, 300)}\``,
+              gate.suppressedSinceLast
+                ? `- **另有**：上次告警后还有 ${gate.suppressedSinceLast} 个事件同样进入死信队列（30 分钟内合并提醒）`
+                : '',
+              `\n请前往 \`/admin\` 监控大盘查看死信队列并排查上游模型或数据源状态。`,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          });
+        }
         log.error('Event moved to Dead-Letter Queue (DLQ)', { eventId: event.id, error: msg });
       } else {
         log.warn('Event scheduled for exponential-backoff retry', {
@@ -426,14 +529,21 @@ export class AgentHarness {
       .filter(Boolean)
       .join('\n');
 
-    await this.runInteractiveLoop({
-      event,
-      chatId: this.defaultChatId,
-      userPrompt: prompt,
-      urgency: triage.forceImmediate || triage.priority === 'P0' ? 'immediate' : 'batch',
-      replyTitle: triage.priority === 'P0' ? `🚨 ${event.title}` : `💡 主动提醒：${event.title}`,
-      autonomousMode: true,
-    });
+    const routed = this.routeProactiveEvent(event, { title: event.title });
+    try {
+      await this.runInteractiveLoop({
+        event,
+        chatId: this.defaultChatId,
+        userPrompt: prompt,
+        urgency: triage.forceImmediate || triage.priority === 'P0' ? 'immediate' : 'batch',
+        replyTitle: triage.priority === 'P0' ? `🚨 ${event.title}` : `💡 主动提醒：${event.title}`,
+        autonomousMode: true,
+        broadcast: true,
+      });
+    } finally {
+      // Silent handling (agent chose not to notify) must not leave an empty conversation behind
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
+    }
   }
 
   /**
@@ -452,17 +562,23 @@ export class AgentHarness {
       return;
     }
 
-    // Agent self-set timer wakeup
+    // Agent self-set timer wakeup: each reminder is its own topic unless it matches a recent conversation
     const chatId = (payload.chatId as string | undefined) || this.defaultChatId;
-    await this.runInteractiveLoop({
-      event,
-      chatId,
-      userPrompt: `【定时唤醒任务触发】\n任务名称：${event.title}\n任务说明：${String(
-        payload.instruction ?? event.content
-      )}\n请执行该任务；如有需要汇报给用户的内容，请直接输出清晰的中文结论。`,
-      urgency: 'immediate',
-      replyTitle: `⏰ 定时跟进：${event.title}`,
-    });
+    const routed = this.routeProactiveEvent(event, { title: event.title });
+    try {
+      await this.runInteractiveLoop({
+        event,
+        chatId,
+        userPrompt: `【定时唤醒任务触发】\n任务名称：${event.title}\n任务说明：${String(
+          payload.instruction ?? event.content
+        )}\n请执行该任务；如有需要汇报给用户的内容，请直接输出清晰的中文结论。`,
+        urgency: 'immediate',
+        replyTitle: `⏰ 定时跟进：${event.title}`,
+        broadcast: true,
+      });
+    } finally {
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
+    }
   }
 
   private async runDigestSynthesis(event: InboxEvent, digestTitle: string): Promise<void> {
@@ -473,12 +589,22 @@ export class AgentHarness {
       return;
     }
 
+    // Every digest is its own conversation ("早间简报 · 12-17"), never appended to the main chat
+    const mmdd = new Date().toISOString().slice(5, 10);
+    const routed = this.routeProactiveEvent(event, {
+      title: `${digestTitle} · ${mmdd}`,
+      sourceKey: `digest:${digestTitle}`,
+      burstMs: 10 * 60 * 1000, // a double-clicked "今日简报" reuses the same digest conversation
+    });
+    const digestSessionId = this.outboxSession(routed.sessionId);
+
     if (!this.router.isConfigured()) {
       const lines = candidates.map(
         (c, i) => `${i + 1}. [${c.source_type}] **${c.title}**${c.url ? ` ([原文](${c.url}))` : ''}`
       );
       this.db.enqueueOutbox({
-        chatId: this.defaultChatId,
+        broadcast: true,
+        sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}（${candidates.length} 条）`,
         body: lines.join('\n'),
@@ -507,7 +633,8 @@ export class AgentHarness {
       });
 
       this.db.enqueueOutbox({
-        chatId: this.defaultChatId,
+        broadcast: true,
+        sessionId: digestSessionId,
         urgency: 'immediate',
         title: `📰 ${digestTitle}`,
         body: result.text.trim(),
@@ -524,14 +651,19 @@ export class AgentHarness {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(event.id, 'failed', msg);
+      if (routed.created) this.db.discardAutoSessionIfUnused(routed.sessionId);
     }
   }
 
   private async handleInteractiveMessage(event: InboxEvent): Promise<void> {
     const meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
-    const channel = (meta.channel as string | undefined) || 'feishu';
+    const channel = this.channelOfEvent(event, meta);
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
     const text = event.content.trim();
+
+    // A reply to one of our messages continues THAT conversation (Anthropic: replies resume the
+    // original session). Plain, non-quoted messages stay in the main chat.
+    this.applyReplySession(event, channel);
 
     // Fast-path text approval command: "approve <id>" or "reject <id>"
     const approvalMatch = text.match(/^(approve|reject)\s+([a-f0-9-]+)$/i);
@@ -609,22 +741,144 @@ export class AgentHarness {
       resolvedEvent = { ...event, session_id: routing.sessionId };
     }
 
+    // Fold any other messages the user sent in the meantime into this same run, so the agent reads
+    // them together and answers once (fewer tokens, no duplicate replies).
+    const merged = await this.collectMergeableMessages(resolvedEvent, channel);
     await this.runInteractiveLoop({
       event: resolvedEvent,
       channel,
       chatId,
-      userPrompt: text,
+      userPrompt: merged.prompt,
+      mergedEventIds: merged.events.map((e) => e.id),
       urgency: 'immediate',
       replyTitle: '🤖 Personal Agent',
       replyToMessageId: meta.ackMessageId as string | undefined,
     });
+    this.finishMergedMessages(event, merged.events, channel, chatId);
+  }
+
+  private static isApprovalText(text: string): boolean {
+    const t = text.trim();
+    return (
+      /^(approve|reject)\s+[a-f0-9-]+$/i.test(t) || /^(?:approve|同意|批准|通过|reject|拒绝|不同意)$/i.test(t)
+    );
+  }
+
+  /**
+   * Which existing conversation (if any) does this IM message reply to?
+   * Pure lookup — no side effects. Uses the platform's own reply-to message id when available,
+   * otherwise the quoted text.
+   */
+  private resolveReplySession(event: InboxEvent, channel: string): string | null {
+    if (event.session_id) return event.session_id;
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
+    } catch {
+      return null;
+    }
+    const ids = Array.isArray(meta.replyToMessageIds) ? meta.replyToMessageIds.map(String) : [];
+    let hit = ids.length
+      ? this.db.findReplySession({ channel, platformMessageIds: ids })
+      : { matched: false, sessionId: null as string | null };
+    if (!hit.matched && typeof meta.quotedText === 'string' && meta.quotedText.trim()) {
+      hit = this.db.findReplySessionByQuote({
+        channel,
+        chatId: typeof meta.chatId === 'string' ? meta.chatId : null,
+        quotedText: meta.quotedText,
+      });
+    }
+    return hit.matched && hit.sessionId && this.db.sessionExists(hit.sessionId) ? hit.sessionId : null;
+  }
+
+  private applyReplySession(event: InboxEvent, channel: string): void {
+    if (event.session_id) return;
+    const sessionId = this.resolveReplySession(event, channel);
+    if (!sessionId) return;
+    this.db.assignEventSession(event.id, sessionId);
+    event.session_id = sessionId;
+  }
+
+  /**
+   * Take every other still-pending message from the same chat and conversation so they run together.
+   * IM users send bursts; a short settle window lets the burst finish arriving first.
+   */
+  private async collectMergeableMessages(
+    event: InboxEvent,
+    channel: string
+  ): Promise<{ events: InboxEvent[]; prompt: string }> {
+    const text = event.content.trim();
+    if (AgentHarness.isApprovalText(text)) return { events: [], prompt: text };
+
+    const settleMs = Number(process.env.MESSAGE_MERGE_SETTLE_MS ?? 1500);
+    if (event.source_type !== 'web_message' && settleMs > 0) {
+      const waitMs = settleMs - (Date.now() - new Date(event.created_at).getTime());
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    const chatKey = (e: InboxEvent): string => {
+      try {
+        const m = e.raw_meta ? (JSON.parse(e.raw_meta) as Record<string, unknown>) : {};
+        return String(m.chatId ?? '');
+      } catch {
+        return '';
+      }
+    };
+
+    const candidates = this.db.listPendingChatSiblings(event).filter((sib) => {
+      if (AgentHarness.isApprovalText(sib.content)) return false;
+      if (chatKey(sib) !== chatKey(event)) return false;
+      const sibSession = this.resolveReplySession(sib, channel) ?? sib.session_id ?? null;
+      return sibSession === (event.session_id ?? null);
+    });
+
+    const claimed = new Set(this.db.claimEvents(candidates.map((c) => c.id)));
+    const siblings = candidates.filter((c) => claimed.has(c.id));
+    for (const sib of siblings) this.applyReplySession(sib, channel);
+
+    return {
+      events: siblings,
+      prompt: [text, ...siblings.map((s) => s.content.trim())].filter(Boolean).join('\n'),
+    };
+  }
+
+  /** Close out the folded-in messages with the same outcome as the run that answered them. */
+  private finishMergedMessages(
+    event: InboxEvent,
+    merged: InboxEvent[],
+    channel: string,
+    chatId?: string
+  ): void {
+    if (merged.length === 0) return;
+    const failed = this.db.getInboxEvent(event.id)?.status === 'failed';
+    for (const sib of merged) {
+      this.db.markEventStatus(sib.id, failed ? 'failed' : 'done', failed ? 'merged run failed' : undefined);
+
+      // Feishu showed a "收到，正在处理…" card for each message; settle the ones we folded in
+      try {
+        const m = sib.raw_meta ? (JSON.parse(sib.raw_meta) as Record<string, unknown>) : {};
+        if (m.ackMessageId) {
+          this.db.enqueueOutbox({
+            channel,
+            chatId,
+            sessionId: this.outboxSession(event.session_id),
+            urgency: 'immediate',
+            title: '✅ 已与同一轮消息合并处理',
+            body: `> ${sib.content.slice(0, 80)}`,
+            cardMeta: { updateMessageId: String(m.ackMessageId), kind: 'merge_ack', hidden: true },
+          });
+        }
+      } catch {
+        // ack patching is best-effort
+      }
+    }
   }
 
   private async handleApprovalCallback(event: InboxEvent): Promise<void> {
     const meta = event.raw_meta ? (JSON.parse(event.raw_meta) as Record<string, unknown>) : {};
     const approvalId = String(meta.approvalId || '');
     const decision = meta.decision === 'approved' ? 'approved' : 'rejected';
-    const channel = (meta.channel as string | undefined) || 'feishu';
+    const channel = this.channelOfEvent(event, meta);
     const chatId = (meta.chatId as string | undefined) || this.defaultChatId;
 
     await this.processApprovalDecision(approvalId, decision, chatId, channel, event);
@@ -657,6 +911,8 @@ export class AgentHarness {
         urgency: 'immediate',
         title: '审批已处理',
         body: `审批 \`${approvalId}\` 当前状态为 \`${row.status}\`，无需重复操作。`,
+        // Pure duplicate-receipt noise in the web chat; still delivered to IM channels
+        cardMeta: { kind: 'receipt', hidden: true },
       });
       return;
     }
@@ -823,7 +1079,7 @@ export class AgentHarness {
       '## 身份与运行环境（Always-Online 5-Primitives Runtime）',
       '你的唯一身份是 **Always-Online** —— 常驻在用户本机的 7×24 个人 AI 助理。无论底层路由到哪家大模型，被问及「你是谁」或自我介绍时，都必须以 **Always-Online 个人 AI 助理** 身份回答，绝不要自称 Kimi、Moonshot AI、ChatGPT、OpenAI、Claude、Gemini 或任何底层模型厂商名称。',
       '你拥有以下原语与能力，自行决定何时组合使用：',
-      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）会自动挂起审批卡片，审批通过后在脱敏环境中执行并续跑。',
+      '- **隔离工作区与通用执行（`workspace_list` / `workspace_read` / `workspace_write` / `run_shell` / `web_search`）**：可直接在 `workspace/` 写脚本、生成文档、处理数据并联网检索；运行 Shell/Python 脚本（`run_shell`）：工作区内只读命令自动执行，脚本/联网类会弹窗请用户审批（用户可选信任本对话一段时间），通过后在脱敏环境中执行并续跑。',
       '- **受控 CLI（`run_cli`）**：白名单执行 `agently-cli`（QQ Agent Mail）、`lark-cli`（飞书）、`douyin-open-cli`（抖音）；只读命令与 `--help` 自动放行，写入/发信/发布类命令会自动挂起审批卡片。',
       '- **自管理上下文与记忆（`manage_context` / `read_memory` / `search_memory` / `write_memory`）**：可随时整理当前会话摘要，或检索/沉淀长期偏好、待办与事实到 `memory/`。',
       '- **按需技能与主动调度（`load_skill` / `set_timer` / `notify_user`）**：按需加载 `skills/` 规范，按需设定未来定时唤醒或主动推送。',
@@ -843,6 +1099,8 @@ export class AgentHarness {
     turnCount?: number;
     sessionId?: string;
     startedAtMs?: number;
+    maxSteps?: number;
+    budgetLabel?: string;
   }): string {
     const usage = this.db.getUsageSummaryToday();
     const fb = this.db.getFeedbackStats();
@@ -856,6 +1114,9 @@ export class AgentHarness {
       `## 实时计量器（Meter）`,
       `- 时间：${new Date().toISOString()} | 会话：${opts?.sessionId || 'main'}${opts?.turnCount !== undefined ? `（游标后未压缩 ${opts.turnCount} 条消息）` : ''}`,
       `- 模型：smart=${this.router.getModelName('smart')} | fast=${this.router.getModelName('fast')}`,
+      opts?.maxSteps
+        ? `- 步数预算（${opts.budgetLabel || '默认'}）：最多 ${opts.maxSteps} 步工具调用（严禁重复调用相同工具与参数；接近上限时立即停止调工具并总结回复）`
+        : '',
       `- 上下文估算：~${estCtxTokens} tok（压缩水位 ${low} / ${high} tok）${elapsedMs > 0 ? ` | 已耗时 ${(elapsedMs / 1000).toFixed(1)}s` : ''}`,
       `- 今日累计：${usage.runs} 次运行 | in=${usage.inputTokens} / out=${usage.outputTokens} tokens | 估算费用 ~$${estCostUsd.toFixed(4)}`,
       fb.total > 0 ? `- 反馈满意度：${fb.satisfactionRate}%（👍 ${fb.up} / 👎 ${fb.down}）` : '',
@@ -869,7 +1130,9 @@ export class AgentHarness {
    */
   private buildTools(ctx: {
     runId: string;
-    channel: string;
+    channel?: string;
+    /** Proactive run (RSS / timer / email...): messages the agent sends go to every live channel. */
+    broadcast?: boolean;
     chatId?: string;
     sessionId?: string;
     userPrompt: string;
@@ -890,11 +1153,13 @@ export class AgentHarness {
         }),
         execute: async ({ title, body, urgency }) => {
           this.db.enqueueOutbox({
-            channel: ctx.channel,
+            channel: ctx.broadcast ? undefined : ctx.channel,
             chatId: ctx.chatId,
+            sessionId: this.outboxSession(ctx.sessionId),
             urgency,
             title,
             body,
+            broadcast: ctx.broadcast,
           });
           ctx.onNotified();
           return `已写入 Outbox（urgency=${urgency}），即将推送给用户`;
@@ -924,9 +1189,10 @@ export class AgentHarness {
           if (isWhitelistedSender(email, whitelist)) {
             const res = await executeAllowedCli('agently-cli', cliArgs);
             this.db.enqueueOutbox({
-              channel: ctx.channel,
+              channel: ctx.broadcast ? undefined : ctx.channel,
               chatId: ctx.chatId,
-              sessionId: ctx.sessionId,
+              sessionId: this.outboxSession(ctx.sessionId),
+              broadcast: ctx.broadcast,
               urgency: 'immediate',
               title: `✉️ 已自动回复白名单邮件：${finalSubject}`,
               body: `**收件人**：\`${email}\`\n**原因**：${reason}\n\n**回复内容**：\n${body.slice(0, 1200)}`,
@@ -999,7 +1265,8 @@ export class AgentHarness {
         },
       }),
       write_memory: tool({
-        description: '写入或追加内容到 memory/ 目录下的记忆文件（如更新用户兴趣画像或记录长期笔记）',
+        description:
+          '写入或追加长期记忆（路径相对 memory/ 目录，如 PROFILE.md 或 TOPICS/reading-list.md，勿加 memory/ 前缀）。严禁为每篇新闻/文章单独新建 TOPICS/xxx.md 文件！阅读笔记与文章摘要统一精简追加到 TOPICS/reading-list.md；仅在更新用户画像或极少数核心长期主题时写入。',
         parameters: z.object({
           path: z.string(),
           content: z.string(),
@@ -1108,16 +1375,41 @@ export class AgentHarness {
       }),
       run_shell: tool({
         description:
-          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。所有命令均需用户审批卡片确认后执行，执行完毕会自动续跑后续步骤。',
+          '在隔离工作区（workspace/）内执行通用 Shell / Python / Node 脚本命令（环境变量已脱敏不含 .env 密钥）。仅限工作区内的只读命令（ls/cat/head/tail/grep/wc 等）会自动执行；脚本、联网等其他命令需用户在弹窗中审批（用户可选「信任本对话 30 分钟」免再审批）。审批通过后自动续跑后续步骤。请尽量把多步操作合并成一条命令，减少打扰。',
         parameters: z.object({
           command: z.string().describe('要在 workspace/ 内执行的命令，如 python3 analyze.py'),
           reason: z.string().describe('本次执行的目的（展示给用户审批）'),
         }),
         execute: async ({ command, reason }) => {
-          const check = classifyShellCommand(command);
+          const wsDir = getWorkspaceDir();
+          const check = classifyShellCommand(command, { workspaceDir: wsDir });
           if (!check.allowed) {
             return `拒绝执行：${check.reason}`;
           }
+
+          // Tier 1: provably read-only commands. Tier 2: the user explicitly trusted this conversation for a while.
+          const sessionKey = this.outboxSession(ctx.sessionId) ?? 'main';
+          const via: 'safe-readonly' | 'trust-window' | null = check.autoApprove
+            ? 'safe-readonly'
+            : this.db.getActiveApprovalTrust(sessionKey, 'run_shell')
+              ? 'trust-window'
+              : null;
+          if (via) {
+            this.db.recordAutoApproval({
+              runId: ctx.runId,
+              toolName: 'run_shell',
+              toolArgs: { command },
+              reason,
+              sessionId: sessionKey,
+              via,
+            });
+            const res = await executeWorkspaceShell(wsDir, command);
+            const out = res.stdout || res.stderr || `执行完成 (exitCode=${res.exitCode})`;
+            return `已在隔离工作区执行（${
+              via === 'safe-readonly' ? '只读命令自动放行' : '信任窗口内自动放行'
+            }）exitCode=${res.exitCode}\n${out.slice(0, 6000)}`;
+          }
+
           const { approvalId } = this.permissions.requireDeferredApproval({
             runId: ctx.runId,
             chatId: ctx.chatId,
@@ -1300,7 +1592,7 @@ export class AgentHarness {
       content: userPrompt,
       sender: 'web_user',
       sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
-      rawMeta: { channel: 'feishu', sessionId },
+      rawMeta: { channel: 'web', sessionId },
     });
     const eventId = enq.id!;
     this.db.markEventStatus(eventId, 'processing');
@@ -1309,7 +1601,7 @@ export class AgentHarness {
       const fallback = '⚠️ 尚未在 `.env` 中配置 LLM API Key。';
       emit('delta', { text: fallback });
       const outboxId = this.db.enqueueOutbox({
-        channel: 'feishu',
+        channel: 'web',
         sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
         urgency: 'immediate',
         title: '🤖 Personal Agent',
@@ -1329,8 +1621,8 @@ export class AgentHarness {
 
     const tools = this.buildTools({
       runId,
-      channel: 'feishu',
-      chatId: this.defaultChatId,
+      channel: 'web',
+      chatId: undefined,
       sessionId: effectiveSessionId,
       userPrompt,
       onDeferred: (id) => {
@@ -1358,6 +1650,7 @@ export class AgentHarness {
       messages.reduce((n, m) => n + m.content.length, 0);
 
     try {
+      const budget = resolveStepBudget({ sourceType: 'web_message' });
       const systemPrompt = [
         ...baseSystemParts,
         this.buildMeterContext({
@@ -1365,34 +1658,95 @@ export class AgentHarness {
           turnCount: recentTurns.length,
           sessionId: effectiveSessionId,
           startedAtMs,
+          maxSteps: budget.maxSteps,
+          budgetLabel: budget.label,
         }),
       ].join('\n\n');
 
       const consumeStream = async (modelName: string) => {
+        const doomGuard = new DoomLoopGuard(3);
+        const ac = new AbortController();
+        let doomTripped = false;
+
         const result = streamText({
           model: this.router.getModelByName(modelName),
           system: systemPrompt,
           messages,
           tools,
-          maxSteps: 6,
+          maxSteps: budget.maxSteps,
+          abortSignal: ac.signal,
         });
 
         let textOut = '';
-        for await (const part of result.fullStream) {
-          if (part.type === 'text-delta') {
-            textOut += part.textDelta;
-            emit('delta', { text: part.textDelta });
-          } else if (part.type === 'reasoning') {
-            emit('reasoning', { text: part.textDelta });
-          } else if (part.type === 'tool-call') {
-            emit('tool', { name: part.toolName, status: 'calling' });
-          } else if (part.type === 'tool-result') {
-            emit('tool', { name: part.toolName, status: 'done' });
-          } else if (part.type === 'error') {
-            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        const toolSummaries: string[] = [];
+        try {
+          for await (const part of result.fullStream) {
+            if (part.type === 'text-delta') {
+              textOut += part.textDelta;
+              emit('delta', { text: part.textDelta });
+            } else if (part.type === 'reasoning') {
+              emit('reasoning', { text: part.textDelta });
+            } else if (part.type === 'tool-call') {
+              emit('tool', { name: part.toolName, status: 'calling' });
+              const check = doomGuard.record(part.toolName, part.args);
+              if (check.tripped) {
+                doomTripped = true;
+                log.warn('Doom-loop guard tripped in streamWebChat; switching to final synthesis', {
+                  signature: check.signature,
+                  count: check.count,
+                });
+                ac.abort();
+                break;
+              }
+            } else if (part.type === 'tool-result') {
+              emit('tool', { name: part.toolName, status: 'done' });
+              const rawRes =
+                typeof part.result === 'string' ? part.result : JSON.stringify(part.result ?? '');
+              toolSummaries.push(`[工具 ${part.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
+            } else if (part.type === 'error') {
+              throw part.error instanceof Error ? part.error : new Error(String(part.error));
+            }
           }
+        } catch (streamErr) {
+          if (!doomTripped) throw streamErr;
         }
-        const usage = await result.usage;
+        let usage = doomTripped
+          ? { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+          : await result.usage;
+
+        // If the model spent all maxSteps or tripped doom-loop guard without final text,
+        // run a 1-step synthesis pass without tools so the user always gets a real answer.
+        if (!textOut.trim() && !deferredApprovalId && !proactivelyNotified && toolSummaries.length > 0) {
+          const synth = streamText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content:
+                  `以下是你刚才调用工具获取到的完整结果，请不要再调用工具，直接用简洁清晰的中文回复用户刚才的问题：\n\n` +
+                  toolSummaries.join('\n\n').slice(0, 12000),
+              },
+            ],
+            maxSteps: 1,
+          });
+          for await (const part of synth.fullStream) {
+            if (part.type === 'text-delta') {
+              textOut += part.textDelta;
+              emit('delta', { text: part.textDelta });
+            } else if (part.type === 'reasoning') {
+              emit('reasoning', { text: part.textDelta });
+            }
+          }
+          const synthUsage = await synth.usage;
+          usage = {
+            promptTokens: (usage?.promptTokens ?? 0) + (synthUsage?.promptTokens ?? 0),
+            completionTokens: (usage?.completionTokens ?? 0) + (synthUsage?.completionTokens ?? 0),
+            totalTokens: (usage?.totalTokens ?? 0) + (synthUsage?.totalTokens ?? 0),
+          };
+        }
+
         return { fullText: textOut, usage };
       };
 
@@ -1416,6 +1770,8 @@ export class AgentHarness {
         usage = r.usage;
       }
 
+      this.noteModelSuccess(this.router.getModelName('smart'));
+
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
           inputTokens: usage?.promptTokens ?? 0,
@@ -1430,8 +1786,7 @@ export class AgentHarness {
       let outboxId: string | null = null;
       if (!proactivelyNotified) {
         outboxId = this.db.enqueueOutbox({
-          channel: 'feishu',
-          chatId: this.defaultChatId,
+          channel: 'web',
           sessionId: sessionId && sessionId !== 'main' ? sessionId : undefined,
           urgency: 'immediate',
           title: '🤖 Personal Agent',
@@ -1453,6 +1808,7 @@ export class AgentHarness {
       const msg = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(eventId, 'failed', msg);
+      this.reportModelFailure(err, this.router.getModelName('smart'));
       emit('error', { error: msg });
     }
   }
@@ -1462,12 +1818,15 @@ export class AgentHarness {
     channel?: string;
     chatId?: string;
     userPrompt: string;
+    mergedEventIds?: string[];
     urgency: 'immediate' | 'batch';
     replyTitle: string;
     replyToMessageId?: string;
     autonomousMode?: boolean;
+    /** Proactive run: whatever the agent says is pushed to every live channel. */
+    broadcast?: boolean;
   }): Promise<void> {
-    const channel = params.channel ?? 'feishu';
+    const channel = params.channel;
     if (!this.router.isConfigured()) {
       const usage = this.db.getUsageSummaryToday();
       const recent = this.db.getRecentEvents(5);
@@ -1501,6 +1860,7 @@ export class AgentHarness {
     const tools = this.buildTools({
       runId,
       channel,
+      broadcast: params.broadcast,
       chatId: params.chatId,
       sessionId: effectiveSessionId,
       userPrompt: params.userPrompt,
@@ -1516,7 +1876,10 @@ export class AgentHarness {
       const sessionSummary = this.db.formatHierarchicalSummary(effectiveSessionId);
       const recentTurns = params.autonomousMode
         ? []
-        : this.db.getSessionRecentTurns(effectiveSessionId, 300, params.event.id);
+        : this.db.getSessionRecentTurns(effectiveSessionId, 300, [
+            params.event.id,
+            ...(params.mergedEventIds ?? []),
+          ]);
       const messages = [
         ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
         { role: 'user' as const, content: params.userPrompt },
@@ -1529,6 +1892,14 @@ export class AgentHarness {
       const contextChars =
         baseSystemParts.reduce((n, s) => n + s.length, 0) +
         messages.reduce((n, m) => n + m.content.length, 0);
+      const isDigest =
+        /digest/i.test(String(params.event.source_type)) ||
+        /digest/i.test(params.event.source_id || '');
+      const budget = resolveStepBudget({
+        sourceType: params.event.source_type,
+        autonomousMode: params.autonomousMode,
+        isDigest,
+      });
       const systemPrompt = [
         ...baseSystemParts,
         this.buildMeterContext({
@@ -1536,8 +1907,84 @@ export class AgentHarness {
           turnCount: recentTurns.length,
           sessionId: effectiveSessionId,
           startedAtMs,
+          maxSteps: budget.maxSteps,
+          budgetLabel: budget.label,
         }),
       ].join('\n\n');
+
+      const runWithBudget = async (modelName: string) => {
+        const doomGuard = new DoomLoopGuard(3);
+        const ac = new AbortController();
+        const toolSummaries: string[] = [];
+        let doomTripped = false;
+        let out: { text: string; usage?: { promptTokens?: number; completionTokens?: number } };
+
+        try {
+          const r = await generateText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages,
+            tools,
+            maxSteps: budget.maxSteps,
+            abortSignal: ac.signal,
+            onStepFinish: (step) => {
+              for (const tc of step.toolCalls ?? []) {
+                const check = doomGuard.record(tc.toolName, tc.args);
+                if (check.tripped) {
+                  doomTripped = true;
+                  log.warn('Doom-loop guard tripped in runAgentLoop; switching to final synthesis', {
+                    signature: check.signature,
+                    count: check.count,
+                  });
+                  ac.abort();
+                  break;
+                }
+              }
+              for (const tr of step.toolResults ?? []) {
+                const rawRes =
+                  typeof tr.result === 'string' ? tr.result : JSON.stringify(tr.result ?? '');
+                toolSummaries.push(`[工具 ${tr.toolName} 返回]: ${rawRes.slice(0, 1800)}`);
+              }
+            },
+          });
+          out = { text: r.text, usage: r.usage };
+        } catch (err) {
+          if (!doomTripped) throw err;
+          out = { text: '', usage: { promptTokens: 0, completionTokens: 0 } };
+        }
+
+        if (
+          !out.text.trim() &&
+          !deferredApprovalId &&
+          !proactivelyNotified &&
+          toolSummaries.length > 0 &&
+          (!params.autonomousMode || params.urgency === 'immediate')
+        ) {
+          const synth = await generateText({
+            model: this.router.getModelByName(modelName),
+            system: systemPrompt,
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content:
+                  `以下是你刚才调用工具获取到的完整结果，请不要再调用工具，直接用简洁清晰的中文输出最终结论：\n\n` +
+                  toolSummaries.join('\n\n').slice(0, 12000),
+              },
+            ],
+            maxSteps: 1,
+          });
+          out = {
+            text: synth.text,
+            usage: {
+              promptTokens: (out.usage?.promptTokens ?? 0) + (synth.usage?.promptTokens ?? 0),
+              completionTokens:
+                (out.usage?.completionTokens ?? 0) + (synth.usage?.completionTokens ?? 0),
+            },
+          };
+        }
+        return out;
+      };
 
       const primaryModel = this.router.getModelName('smart');
       const abortController = new AbortController();
@@ -1545,14 +1992,7 @@ export class AgentHarness {
       let result;
       try {
         try {
-          result = await generateText({
-            model: this.router.getModelByName(primaryModel),
-            system: systemPrompt,
-            messages,
-            tools,
-            maxSteps: 6,
-            abortSignal: abortController.signal,
-          });
+          result = await runWithBudget(primaryModel);
         } catch (primaryErr) {
           if (abortController.signal.aborted) throw primaryErr;
           const fallbackModel = isTransientUpstreamError(primaryErr)
@@ -1563,20 +2003,15 @@ export class AgentHarness {
             `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
             { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
           );
-          result = await generateText({
-            model: this.router.getModelByName(fallbackModel),
-            system: systemPrompt,
-            messages,
-            tools,
-            maxSteps: 6,
-            abortSignal: abortController.signal,
-          });
+          result = await runWithBudget(fallbackModel);
         }
       } finally {
         if (this.activeAbortControllers.get(effectiveSessionId) === abortController) {
           this.activeAbortControllers.delete(effectiveSessionId);
         }
       }
+
+      this.noteModelSuccess(this.router.getModelName('smart'));
 
       if (deferredApprovalId) {
         this.db.finishRun(runId, 'deferred', {
@@ -1589,11 +2024,13 @@ export class AgentHarness {
         // (or if it's a P0 event and the agent forgot to call notify_user, fallback-push its text)
         if (!proactivelyNotified && params.urgency === 'immediate' && result.text.trim()) {
           this.db.enqueueOutbox({
-            channel,
+            channel: params.broadcast ? undefined : channel,
             chatId: params.chatId,
+            sessionId: this.outboxSession(effectiveSessionId),
             urgency: 'immediate',
             title: params.replyTitle,
             body: result.text.trim(),
+            broadcast: params.broadcast,
           });
         }
         this.db.finishRun(runId, 'completed', {
@@ -1604,11 +2041,13 @@ export class AgentHarness {
       } else {
         if (!proactivelyNotified) {
           this.db.enqueueOutbox({
-            channel,
+            channel: params.broadcast ? undefined : channel,
             chatId: params.chatId,
+            sessionId: this.outboxSession(effectiveSessionId),
             urgency: params.urgency,
             title: params.replyTitle,
             body: result.text.trim() || '已完成处理。',
+            broadcast: params.broadcast,
             cardMeta: params.replyToMessageId
               ? { updateMessageId: params.replyToMessageId }
               : undefined,
@@ -1634,11 +2073,22 @@ export class AgentHarness {
       }
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(params.event.id, 'failed', msg);
+
+      // A model outage is broadcast ONCE (throttled) by reportModelFailure; don't also spam a card per run.
+      const failure = this.reportModelFailure(err, this.router.getModelName('smart'));
+      const modelDown = failure.info.kind !== 'other';
+      if (params.broadcast && modelDown) return; // proactive run + outage: the broadcast alert covers it
+
       this.db.enqueueOutbox({
-        chatId: params.chatId,
+        // proactive runs have nobody waiting for an answer: keep their errors in-app instead of paging every channel
+        channel: params.broadcast ? 'web' : channel,
+        chatId: params.broadcast ? undefined : params.chatId,
+        sessionId: this.outboxSession(effectiveSessionId),
         urgency: 'immediate',
-        title: '⚠️ 处理失败',
-        body: `执行过程中出现错误：\`${msg}\``,
+        title: modelDown ? '⚠️ 模型暂时不可用' : '⚠️ 处理失败',
+        body: modelDown
+          ? `${failure.info.label}。${failure.info.hint}。\n\n原始错误：\`${msg.slice(0, 200)}\``
+          : `执行过程中出现错误：\`${msg}\``,
         cardMeta: params.replyToMessageId ? { updateMessageId: params.replyToMessageId } : undefined,
       });
     }

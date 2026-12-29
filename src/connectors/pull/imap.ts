@@ -132,6 +132,7 @@ export async function pollImapEmails(
     log.warn('IMAP poll failed', { failures, error: msg });
     if (failures === 3) {
       db.enqueueOutbox({
+        broadcast: true,
         urgency: 'immediate',
         title: `⚠️ Watchdog 告警：IMAP 邮箱连续拉取失败`,
         body: `邮箱 \`${creds.user}\` 已连续 3 次连接/拉取失败。\n错误：\`${msg}\``,

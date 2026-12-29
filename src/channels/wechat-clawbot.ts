@@ -139,6 +139,10 @@ export class WechatClawBotChannel implements ChannelAdapter {
     return null;
   }
 
+  isLive(): boolean {
+    return this.isConnected();
+  }
+
   isConnected(): boolean {
     return Boolean(this.creds?.botToken || this.loadSavedCreds()?.botToken);
   }
@@ -187,6 +191,12 @@ export class WechatClawBotChannel implements ChannelAdapter {
             from_user_id?: string;
             context_token?: string;
             item_list?: Array<{ type?: number; text_item?: { text?: string } }>;
+            // Quote-reply payload. Unofficial / undocumented field: handled defensively, absent => no mapping.
+            ref_msg?: {
+              title?: string;
+              item_list?: Array<{ text_item?: { text?: string } }>;
+              message_item?: { text_item?: { text?: string } };
+            };
           }>;
         };
 
@@ -205,6 +215,17 @@ export class WechatClawBotChannel implements ChannelAdapter {
           const text = textParts.join('\n').trim();
           if (!text) continue;
 
+          // If the user quote-replied to one of our messages, keep the quoted text so the reply can be
+          // matched back to the conversation that message belonged to.
+          const quotedText = [
+            msg.ref_msg?.message_item?.text_item?.text,
+            ...(msg.ref_msg?.item_list ?? []).map((it) => it.text_item?.text),
+            msg.ref_msg?.title,
+          ]
+            .filter((t): t is string => Boolean(t))
+            .join('\n')
+            .trim();
+
           this.db.enqueueEvent({
             idempotencyKey: `wechat:${msg.message_id ?? Date.now()}`,
             sourceType: 'wechat_message',
@@ -216,6 +237,7 @@ export class WechatClawBotChannel implements ChannelAdapter {
               channel: 'wechat',
               chatId: fromUser,
               contextToken: msg.context_token,
+              ...(quotedText ? { quotedText } : {}),
             },
           });
           this.onEventEnqueued();

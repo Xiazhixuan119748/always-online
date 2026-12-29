@@ -42,6 +42,7 @@ export async function pollRssFeeds(
       log.warn(`RSS feed failed: ${feed.name}`, { failures, error: msg });
       if (failures === 3) {
         db.enqueueOutbox({
+          broadcast: true,
           urgency: 'immediate',
           title: `⚠️ Watchdog 告警：RSS 源连续失败`,
           body: `数据源 **${feed.name}** (\`${feed.url}\`) 已连续 3 次拉取失败。\n最近错误：\`${msg}\``,

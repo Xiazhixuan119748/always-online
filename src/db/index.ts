@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { isTopicRelated } from '../utils/relatedness.js';
 
 export type EventSourceType =
   | 'feishu_message'
@@ -96,6 +97,9 @@ export interface OutboxRow {
   session_id?: string | null;
   status: 'pending' | 'sent' | 'failed';
   error: string | null;
+  retry_count?: number;
+  next_retry_at?: string | null;
+  platform_message_id?: string | null;
   created_at: string;
   sent_at: string | null;
 }
@@ -195,6 +199,24 @@ export class AgentDatabase {
         resolved_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_approvals_status ON pending_approvals(status);
+
+      -- Alert de-duplication + open-incident tracking (model outages etc.)
+      CREATE TABLE IF NOT EXISTS alert_state (
+        key TEXT PRIMARY KEY,
+        last_sent_at TEXT,
+        suppressed INTEGER NOT NULL DEFAULT 0,
+        incident_open INTEGER NOT NULL DEFAULT 0,
+        detail TEXT
+      );
+
+      -- Time-boxed "trust this conversation" grants. Opt-in by the user, per conversation + tool, expiring.
+      CREATE TABLE IF NOT EXISTS approval_trust (
+        session_key TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        granted_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY (session_key, tool_name)
+      );
 
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY,
@@ -314,6 +336,22 @@ export class AgentDatabase {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN summarized_until_at TEXT;`);
     } catch {
       // column already exists
+    }
+    for (const col of [
+      `ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';`,
+      `ALTER TABLE sessions ADD COLUMN source_key TEXT;`,
+      `ALTER TABLE sessions ADD COLUMN topic_text TEXT;`,
+      `ALTER TABLE outbox ADD COLUMN platform_message_id TEXT;`,
+      // Present in the CREATE TABLE above but missing from databases created before retries existed
+      `ALTER TABLE outbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE outbox ADD COLUMN next_retry_at TEXT;`,
+      `CREATE INDEX IF NOT EXISTS idx_outbox_platform_msg ON outbox(channel, platform_message_id);`,
+    ]) {
+      try {
+        this.db.exec(col);
+      } catch {
+        // column already exists
+      }
     }
     try {
       this.db.exec(`ALTER TABLE event_inbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`);
@@ -765,10 +803,197 @@ export class AgentDatabase {
     return { id, title, created_at: now, updated_at: now };
   }
 
-  listSessions(limit = 40): Array<{ id: string; title: string; created_at: string; updated_at: string }> {
+  listSessions(
+    limit = 40
+  ): Array<{ id: string; title: string; origin: string; created_at: string; updated_at: string }> {
     return this.db
-      .prepare(`SELECT id, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`)
-      .all(limit) as Array<{ id: string; title: string; created_at: string; updated_at: string }>;
+      .prepare(
+        `SELECT id, title, COALESCE(origin, 'user') AS origin, created_at, updated_at
+         FROM sessions WHERE id <> 'main' ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      title: string;
+      origin: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+  }
+
+  /** Create a conversation opened automatically by a proactive event (RSS / email / timer / digest ...). */
+  createAutoSession(params: { title: string; sourceKey: string; topicText: string }): {
+    id: string;
+    title: string;
+  } {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, title, origin, source_key, topic_text, created_at, updated_at)
+         VALUES (?, ?, 'auto', ?, ?, ?, ?)`
+      )
+      .run(id, params.title, params.sourceKey, params.topicText.slice(0, 1500), now, now);
+    return { id, title: params.title };
+  }
+
+  /**
+   * Find a recent auto-created conversation this proactive event belongs to.
+   * Related = enough distinctive keyword overlap. Independent items from one feed (e.g. 8 unrelated HN
+   * posts) must NOT be lumped together, so same-source merging is opt-in (`burstMs`, used by digests).
+   * Zero-Token: pure string heuristics, no LLM involved.
+   */
+  findRelatedAutoSession(params: {
+    sourceKey: string;
+    text: string;
+    windowMs?: number;
+    burstMs?: number;
+  }): string | null {
+    const now = Date.now();
+    const windowMs = params.windowMs ?? 12 * 60 * 60 * 1000;
+    const burstMs = params.burstMs ?? 0;
+    const cutoff = new Date(now - windowMs).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT id, title, source_key, topic_text, updated_at FROM sessions
+         WHERE origin = 'auto' AND updated_at > ? ORDER BY updated_at DESC LIMIT 8`
+      )
+      .all(cutoff) as Array<{
+      id: string;
+      title: string;
+      source_key: string | null;
+      topic_text: string | null;
+      updated_at: string;
+    }>;
+
+    for (const row of rows) {
+      const ageMs = now - new Date(row.updated_at).getTime();
+      if (burstMs > 0 && row.source_key && row.source_key === params.sourceKey && ageMs <= burstMs) {
+        return row.id;
+      }
+      if (isTopicRelated(params.text, `${row.title} ${row.topic_text ?? ''}`)) return row.id;
+    }
+    return null;
+  }
+
+  /** Remember more of what an auto conversation is about so later events can be matched against it. */
+  appendSessionTopic(id: string, text: string) {
+    const row = this.db.prepare(`SELECT topic_text FROM sessions WHERE id = ?`).get(id) as
+      | { topic_text: string | null }
+      | undefined;
+    if (!row) return;
+    const merged = `${row.topic_text ?? ''} ${text}`.trim().slice(-1500);
+    this.db
+      .prepare(`UPDATE sessions SET topic_text = ?, updated_at = ? WHERE id = ?`)
+      .run(merged, new Date().toISOString(), id);
+  }
+
+  sessionExists(id: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM sessions WHERE id = ?`).get(id));
+  }
+
+  assignEventSession(eventId: string, sessionId: string) {
+    this.db.prepare(`UPDATE event_inbox SET session_id = ? WHERE id = ?`).run(sessionId, eventId);
+  }
+
+  /**
+   * An auto conversation is only worth keeping if the agent actually said something in it
+   * (or is waiting on an approval that will). Silent event handling must not leave empty sessions.
+   */
+  discardAutoSessionIfUnused(sessionId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT origin FROM sessions WHERE id = ?`)
+      .get(sessionId) as { origin: string } | undefined;
+    if (!row || row.origin !== 'auto') return false;
+
+    const outbox = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM outbox WHERE session_id = ?`)
+      .get(sessionId) as { n: number };
+    if (outbox.n > 0) return false;
+
+    const pending = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pending_approvals
+         WHERE status = 'pending' AND context_snapshot LIKE ?`
+      )
+      .get(`%"sessionId":"${sessionId}"%`) as { n: number };
+    if (pending.n > 0) return false;
+
+    this.db.prepare(`UPDATE event_inbox SET session_id = NULL WHERE session_id = ?`).run(sessionId);
+    this.db.prepare(`DELETE FROM session_summaries WHERE session_id = ?`).run(sessionId);
+    this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(sessionId);
+    return true;
+  }
+
+  /**
+   * Clear one conversation (`main` = session_id IS NULL).
+   * Keeps: undelivered approval cards still awaiting a decision, system Watchdog cards, and
+   * non-chat inbox events (their idempotency keys stop RSS items from being re-ingested).
+   */
+  clearSessionMessages(sessionId: string): { outboxDeleted: number; eventsDeleted: number } {
+    const isMain = !sessionId || sessionId === 'main';
+    const key = isMain ? 'main' : sessionId;
+
+    const pendingApprovalIds = new Set(
+      (
+        this.db.prepare(`SELECT id FROM pending_approvals WHERE status = 'pending'`).all() as Array<{
+          id: string;
+        }>
+      ).map((r) => r.id)
+    );
+
+    const outboxRows = (
+      isMain
+        ? this.db
+            .prepare(`SELECT id, title, card_meta FROM outbox WHERE session_id IS NULL`)
+            .all()
+        : this.db.prepare(`SELECT id, title, card_meta FROM outbox WHERE session_id = ?`).all(key)
+    ) as Array<{ id: string; title: string; card_meta: string | null }>;
+
+    const deletableOutbox = outboxRows.filter((o) => {
+      if (o.title.includes('Watchdog')) return false;
+      if (o.card_meta) {
+        try {
+          const meta = JSON.parse(o.card_meta) as { approvalId?: string };
+          if (meta.approvalId && pendingApprovalIds.has(meta.approvalId)) return false;
+        } catch {
+          // ignore malformed meta
+        }
+      }
+      return true;
+    });
+
+    this.db.exec('BEGIN');
+    try {
+      const delFeedback = this.db.prepare(`DELETE FROM feedback WHERE outbox_id = ?`);
+      const delOutbox = this.db.prepare(`DELETE FROM outbox WHERE id = ?`);
+      for (const o of deletableOutbox) {
+        delFeedback.run(o.id);
+        delOutbox.run(o.id);
+      }
+
+      const chatTypes = `('web_message','feishu_message','wechat_message','telegram_message')`;
+      const evRes = isMain
+        ? this.db
+            .prepare(
+              `DELETE FROM event_inbox WHERE session_id IS NULL AND source_type IN ${chatTypes}
+               AND status IN ('done','failed')`
+            )
+            .run()
+        : this.db
+            .prepare(
+              `DELETE FROM event_inbox WHERE session_id = ? AND source_type IN ${chatTypes}
+               AND status IN ('done','failed')`
+            )
+            .run(key);
+
+      this.clearSessionSummaryNodes(key);
+      this.updateSessionSummaryWithCursor(key, '', null);
+      this.db.exec('COMMIT');
+      return { outboxDeleted: deletableOutbox.length, eventsDeleted: Number(evRes.changes) };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   touchSession(id: string, firstMessageTitle?: string) {
@@ -1073,8 +1298,13 @@ export class AgentDatabase {
   getSessionRecentTurns(
     sessionId?: string,
     limit = 300,
-    excludeEventId?: string
+    excludeEventId?: string | string[]
   ): Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> {
+    const excluded = new Set(
+      (Array.isArray(excludeEventId) ? excludeEventId : excludeEventId ? [excludeEventId] : []).filter(
+        Boolean
+      )
+    );
     const isMain = !sessionId || sessionId === 'main';
     const { summarizedUntilAt } = this.getSessionContextState(sessionId || 'main');
 
@@ -1122,14 +1352,14 @@ export class AgentDatabase {
           ? this.db
               .prepare(
                 `SELECT title, body, created_at FROM outbox
-                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%' AND (card_meta IS NULL OR card_meta NOT LIKE '%"hidden":true%') AND created_at > ?
                  ORDER BY created_at DESC LIMIT ?`
               )
               .all(summarizedUntilAt, limit)
           : this.db
               .prepare(
                 `SELECT title, body, created_at FROM outbox
-                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%'
+                 WHERE session_id IS NULL AND title NOT LIKE '%Watchdog%' AND (card_meta IS NULL OR card_meta NOT LIKE '%"hidden":true%')
                  ORDER BY created_at DESC LIMIT ?`
               )
               .all(limit)
@@ -1137,14 +1367,14 @@ export class AgentDatabase {
           ? this.db
               .prepare(
                 `SELECT title, body, created_at FROM outbox
-                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%' AND created_at > ?
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%' AND (card_meta IS NULL OR card_meta NOT LIKE '%"hidden":true%') AND created_at > ?
                  ORDER BY created_at DESC LIMIT ?`
               )
               .all(sessionId, summarizedUntilAt, limit)
           : this.db
               .prepare(
                 `SELECT title, body, created_at FROM outbox
-                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%'
+                 WHERE session_id = ? AND title NOT LIKE '%Watchdog%' AND (card_meta IS NULL OR card_meta NOT LIKE '%"hidden":true%')
                  ORDER BY created_at DESC LIMIT ?`
               )
               .all(sessionId, limit)
@@ -1152,7 +1382,7 @@ export class AgentDatabase {
 
     const turns: Array<{ role: 'user' | 'assistant'; content: string; createdAt: string }> = [
       ...userRows
-        .filter((r) => !excludeEventId || r.id !== excludeEventId)
+        .filter((r) => !excluded.has(r.id))
         .map((r) => ({ role: 'user' as const, content: r.content, createdAt: r.created_at })),
       ...assistantRows.map((r) => ({
         role: 'assistant' as const,
@@ -1282,59 +1512,416 @@ export class AgentDatabase {
     return Number(res.changes) > 0;
   }
 
-  // === Outbox ===
-  enqueueOutbox(params: {
-    channel?: string;
-    chatId?: string;
-    sessionId?: string;
-    urgency: 'immediate' | 'batch';
-    title: string;
-    body: string;
-    cardMeta?: Record<string, unknown>;
+  listPendingApprovals(): PendingApprovalRow[] {
+    return this.db
+      .prepare(`SELECT * FROM pending_approvals WHERE status = 'pending' ORDER BY created_at ASC`)
+      .all() as unknown as PendingApprovalRow[];
+  }
+
+  /** Tools whose approvals may be turned into a time-boxed trust window. External side effects never are. */
+  static readonly TRUSTABLE_TOOLS = new Set(['run_shell']);
+
+  grantApprovalTrust(
+    sessionKey: string,
+    toolName: string,
+    minutes = 30,
+    now = new Date()
+  ): { expiresAt: string } | null {
+    if (!AgentDatabase.TRUSTABLE_TOOLS.has(toolName)) return null;
+    const clamped = Math.min(120, Math.max(5, Math.floor(minutes)));
+    const expiresAt = new Date(now.getTime() + clamped * 60_000).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO approval_trust (session_key, tool_name, granted_at, expires_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(session_key, tool_name) DO UPDATE SET granted_at = excluded.granted_at, expires_at = excluded.expires_at`
+      )
+      .run(sessionKey || 'main', toolName, now.toISOString(), expiresAt);
+    return { expiresAt };
+  }
+
+  getActiveApprovalTrust(
+    sessionKey: string,
+    toolName: string,
+    now = new Date()
+  ): { expiresAt: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT expires_at FROM approval_trust WHERE session_key = ? AND tool_name = ? AND expires_at > ?`
+      )
+      .get(sessionKey || 'main', toolName, now.toISOString()) as { expires_at: string } | undefined;
+    return row ? { expiresAt: row.expires_at } : null;
+  }
+
+  listActiveApprovalTrust(now = new Date()): Array<{ sessionKey: string; toolName: string; expiresAt: string }> {
+    const rows = this.db
+      .prepare(`SELECT session_key, tool_name, expires_at FROM approval_trust WHERE expires_at > ?`)
+      .all(now.toISOString()) as Array<{ session_key: string; tool_name: string; expires_at: string }>;
+    return rows.map((r) => ({ sessionKey: r.session_key, toolName: r.tool_name, expiresAt: r.expires_at }));
+  }
+
+  revokeApprovalTrust(sessionKey: string, toolName?: string): number {
+    const res = toolName
+      ? this.db
+          .prepare(`DELETE FROM approval_trust WHERE session_key = ? AND tool_name = ?`)
+          .run(sessionKey || 'main', toolName)
+      : this.db.prepare(`DELETE FROM approval_trust WHERE session_key = ?`).run(sessionKey || 'main');
+    return Number(res.changes);
+  }
+
+  /**
+   * Audit trail for commands that ran WITHOUT a popup (read-only whitelist or an active trust window).
+   * Stored next to real approvals with status `auto_approved` so nothing executes unrecorded.
+   */
+  recordAutoApproval(params: {
+    runId: string;
+    toolName: string;
+    toolArgs: unknown;
+    reason: string;
+    sessionId: string;
+    via: 'safe-readonly' | 'trust-window';
   }): string {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        `INSERT INTO pending_approvals (
+           id, run_id, chat_id, tool_name, tool_args, reason, context_snapshot, status, created_at, resolved_at
+         ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'auto_approved', ?, ?)`
       )
       .run(
         id,
-        params.channel ?? 'feishu',
-        params.chatId ?? null,
-        params.sessionId ?? null,
-        params.urgency,
-        params.title,
-        params.body,
-        params.cardMeta ? JSON.stringify(params.cardMeta) : null,
+        params.runId,
+        params.toolName,
+        JSON.stringify(params.toolArgs),
+        params.reason,
+        JSON.stringify({ sessionId: params.sessionId, auto: params.via }),
+        now,
         now
       );
     return id;
   }
 
-  getPendingOutbox(urgency?: 'immediate' | 'batch'): OutboxRow[] {
+  // === Outbox ===
+  /**
+   * Queue a message for delivery.
+   * - `broadcast: true` fans it out to EVERY live channel: one visible row (shown in the web chat) plus hidden
+   *   mirror rows for the other channels, each with its own retry/failover state.
+   * - Otherwise it goes to `channel`, or to a live channel if none was named (never to an unconfigured one).
+   * - With no live channel at all the row is addressed to `web` (in-app only).
+   * `chatId` is channel-specific: it is only kept for the channel the caller named.
+   */
+  enqueueOutbox(params: {
+    channel?: string;
+    chatId?: string;
+    /** Channel that `chatId` belongs to (needed when broadcasting, e.g. a Feishu chat id). */
+    chatIdChannel?: string;
+    sessionId?: string;
+    urgency: 'immediate' | 'batch';
+    title: string;
+    body: string;
+    cardMeta?: Record<string, unknown>;
+    broadcast?: boolean;
+  }): string {
+    const now = new Date().toISOString();
+    const live = this.liveChannels();
+    const targets =
+      params.broadcast && this.liveChannelResolver
+        ? live.length
+          ? live
+          : ['web']
+        : [params.channel ?? this.defaultChannel()];
+
+    const chatFor = (channel: string): string | null => {
+      if (!params.chatId) return null;
+      if (params.chatIdChannel) return params.chatIdChannel === channel ? params.chatId : null;
+      if (params.channel) return params.chatId; // caller named the channel, so the id is theirs
+      return null; // channel picked by us: let the adapter use its own default chat
+    };
+
+    const baseMeta: Record<string, unknown> = { ...(params.cardMeta ?? {}) };
+    if (params.broadcast) baseMeta.broadcast = true;
+
+    const insert = this.db.prepare(
+      `INSERT INTO outbox (id, channel, chat_id, session_id, urgency, title, body, card_meta, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    );
+
+    let primaryId = '';
+    targets.forEach((channel, index) => {
+      const id = crypto.randomUUID();
+      if (index === 0) primaryId = id;
+      const meta = index === 0 ? baseMeta : { ...baseMeta, hidden: true, mirrorOf: primaryId };
+      insert.run(
+        id,
+        channel,
+        chatFor(channel),
+        params.sessionId ?? null,
+        params.urgency,
+        params.title,
+        params.body,
+        Object.keys(meta).length ? JSON.stringify(meta) : null,
+        now
+      );
+    });
+    return primaryId;
+  }
+
+  // === Live-channel awareness (which IM channels are actually configured/connected) ===
+  private liveChannelResolver?: () => string[];
+
+  setLiveChannelResolver(resolver: () => string[]) {
+    this.liveChannelResolver = resolver;
+  }
+
+  liveChannels(): string[] {
+    try {
+      return this.liveChannelResolver?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Channel for messages that don't name one: a live IM channel, else web-only. Legacy `feishu` without a resolver. */
+  defaultChannel(): string {
+    if (!this.liveChannelResolver) return 'feishu';
+    return this.liveChannels()[0] ?? 'web';
+  }
+
+  /** Move a pending message to another channel (e.g. it was addressed to a channel that is no longer live). */
+  redirectOutbox(id: string, toChannel: string) {
+    this.db.prepare(`UPDATE outbox SET channel = ?, chat_id = NULL WHERE id = ?`).run(toChannel, id);
+  }
+
+  // === Alert throttling & incidents (one alert per outage, not one per failure) ===
+  /**
+   * Returns whether an alert for `key` may be sent now. Within the cooldown it is suppressed and counted,
+   * so the next alert can say "N more since last time".
+   */
+  throttleAlert(
+    key: string,
+    cooldownMs: number,
+    now = new Date()
+  ): { send: boolean; suppressedSinceLast: number } {
+    const row = this.db
+      .prepare(`SELECT last_sent_at, suppressed FROM alert_state WHERE key = ?`)
+      .get(key) as { last_sent_at: string | null; suppressed: number } | undefined;
+
+    const due = !row?.last_sent_at || now.getTime() - new Date(row.last_sent_at).getTime() >= cooldownMs;
+    if (due) {
+      this.db
+        .prepare(
+          `INSERT INTO alert_state (key, last_sent_at, suppressed) VALUES (?, ?, 0)
+           ON CONFLICT(key) DO UPDATE SET last_sent_at = excluded.last_sent_at, suppressed = 0`
+        )
+        .run(key, now.toISOString());
+      return { send: true, suppressedSinceLast: row?.suppressed ?? 0 };
+    }
+    this.db.prepare(`UPDATE alert_state SET suppressed = suppressed + 1 WHERE key = ?`).run(key);
+    return { send: false, suppressedSinceLast: 0 };
+  }
+
+  openIncident(key: string, detail = '') {
+    this.db
+      .prepare(
+        `INSERT INTO alert_state (key, incident_open, detail) VALUES (?, 1, ?)
+         ON CONFLICT(key) DO UPDATE SET incident_open = 1, detail = excluded.detail`
+      )
+      .run(key, detail);
+  }
+
+  /** True if an incident was open (i.e. a "recovered" notice is due). */
+  closeIncident(key: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE alert_state SET incident_open = 0 WHERE key = ? AND incident_open = 1`)
+      .run(key);
+    return Number(res.changes) > 0;
+  }
+
+  getPendingOutbox(urgency?: 'immediate' | 'batch', nowIso = new Date().toISOString()): OutboxRow[] {
+    // Rows waiting out a retry backoff (next_retry_at in the future) are not due yet
     if (urgency) {
       return this.db
         .prepare(
-          `SELECT * FROM outbox WHERE status = 'pending' AND urgency = ? ORDER BY created_at ASC`
+          `SELECT * FROM outbox WHERE status = 'pending' AND urgency = ?
+             AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at ASC`
         )
-        .all(urgency) as unknown as OutboxRow[];
+        .all(urgency, nowIso) as unknown as OutboxRow[];
     }
     return this.db
-      .prepare(`SELECT * FROM outbox WHERE status = 'pending' ORDER BY created_at ASC`)
-      .all() as unknown as OutboxRow[];
+      .prepare(
+        `SELECT * FROM outbox WHERE status = 'pending'
+           AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at ASC`
+      )
+      .all(nowIso) as unknown as OutboxRow[];
   }
 
-  markOutboxSent(id: string) {
+  markOutboxSent(id: string, platformMessageId?: string) {
     const now = new Date().toISOString();
     this.db
-      .prepare(`UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL WHERE id = ?`)
-      .run(now, id);
+      .prepare(
+        `UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, next_retry_at = NULL,
+           platform_message_id = COALESCE(?, platform_message_id) WHERE id = ?`
+      )
+      .run(now, platformMessageId ?? null, id);
   }
 
-  markOutboxFailed(id: string, error: string) {
-    this.db.prepare(`UPDATE outbox SET status = 'failed', error = ? WHERE id = ?`).run(error, id);
+  /**
+   * Delivery failed. Re-queue with exponential backoff (30s, 60s, 2m, 4m ... capped at 15m) until
+   * `maxAttempts` is exhausted, then park it as `failed` (dead). Anthropic's outbox exists precisely
+   * so a failed send can be recovered instead of silently lost.
+   */
+  markOutboxFailed(
+    id: string,
+    error: string,
+    maxAttempts = 5,
+    now = new Date()
+  ): { action: 'retry' | 'dead'; attempts: number; nextRetryAt: string | null } {
+    const row = this.db.prepare(`SELECT retry_count FROM outbox WHERE id = ?`).get(id) as
+      | { retry_count: number | null }
+      | undefined;
+    const attempts = (row?.retry_count ?? 0) + 1;
+
+    if (attempts >= maxAttempts) {
+      this.db
+        .prepare(
+          `UPDATE outbox SET status = 'failed', retry_count = ?, next_retry_at = NULL, error = ? WHERE id = ?`
+        )
+        .run(attempts, error, id);
+      return { action: 'dead', attempts, nextRetryAt: null };
+    }
+
+    const delayMs = Math.min(30_000 * 2 ** (attempts - 1), 15 * 60_000);
+    const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
+    this.db
+      .prepare(
+        `UPDATE outbox SET status = 'pending', retry_count = ?, next_retry_at = ?, error = ? WHERE id = ?`
+      )
+      .run(attempts, nextRetryAt, error, id);
+    return { action: 'retry', attempts, nextRetryAt };
+  }
+
+  /**
+   * Which conversation does a user's IM reply belong to? Look up the outbound platform message
+   * the user replied to. `matched` distinguishes "replied to a known message in main" from "unknown".
+   */
+  findReplySession(params: {
+    channel: string;
+    platformMessageIds: string[];
+  }): { matched: boolean; sessionId: string | null } {
+    for (const pid of params.platformMessageIds.filter(Boolean)) {
+      const row = this.db
+        .prepare(
+          `SELECT session_id FROM outbox WHERE channel = ? AND platform_message_id = ?
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(params.channel, pid) as { session_id: string | null } | undefined;
+      if (row) return { matched: true, sessionId: row.session_id ?? null };
+    }
+    return { matched: false, sessionId: null };
+  }
+
+  /**
+   * Fallback for platforms that only expose the quoted TEXT of a reply (no message id):
+   * match the quote against our recent outbound messages to that chat.
+   */
+  findReplySessionByQuote(params: {
+    channel: string;
+    chatId?: string | null;
+    quotedText: string;
+  }): { matched: boolean; sessionId: string | null } {
+    const snippet = params.quotedText.replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (snippet.length < 8) return { matched: false, sessionId: null };
+    const escaped = snippet.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const row = this.db
+      .prepare(
+        `SELECT session_id FROM outbox
+         WHERE channel = ? AND (? IS NULL OR chat_id IS NULL OR chat_id = ?)
+           AND (body LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(
+        params.channel,
+        params.chatId ?? null,
+        params.chatId ?? null,
+        `%${escaped}%`,
+        `%${escaped}%`
+      ) as { session_id: string | null } | undefined;
+    return row ? { matched: true, sessionId: row.session_id ?? null } : { matched: false, sessionId: null };
+  }
+
+  /**
+   * Retries on one channel are exhausted: hand the SAME message to another live channel instead of
+   * losing it. Chat ids are channel-specific, so the target falls back to that channel's default chat.
+   * Records which channels were tried (so we never ping-pong) and why, visibly in the message itself.
+   */
+  rerouteOutbox(params: {
+    id: string;
+    toChannel: string;
+    triedChannels: string[];
+    fromChannel: string;
+    error: string;
+  }): void {
+    const row = this.db.prepare(`SELECT body, card_meta FROM outbox WHERE id = ?`).get(params.id) as
+      | { body: string; card_meta: string | null }
+      | undefined;
+    if (!row) return;
+
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = row.card_meta ? (JSON.parse(row.card_meta) as Record<string, unknown>) : {};
+    } catch {
+      meta = {};
+    }
+    // updateMessageId points at a card on the failed platform; meaningless on the new one
+    delete meta.updateMessageId;
+    meta.triedChannels = params.triedChannels;
+    meta.failoverFrom = params.fromChannel;
+
+    const note = `\n\n> ↪️ 原渠道 ${params.fromChannel} 多次投递失败（${params.error.slice(0, 120)}），已改由 ${params.toChannel} 补发。`;
+    this.db
+      .prepare(
+        `UPDATE outbox SET channel = ?, chat_id = NULL, status = 'pending', retry_count = 0,
+           next_retry_at = NULL, error = ?, body = ?, card_meta = ?, platform_message_id = NULL WHERE id = ?`
+      )
+      .run(
+        params.toChannel,
+        params.error,
+        row.body + note,
+        JSON.stringify(meta),
+        params.id
+      );
+  }
+
+  getInboxEvent(id: string): InboxEvent | null {
+    const row = this.db.prepare(`SELECT * FROM event_inbox WHERE id = ?`).get(id) as
+      | InboxEvent
+      | undefined;
+    return row ?? null;
+  }
+
+  /** Other not-yet-claimed messages from the same chat — candidates to fold into one run. */
+  listPendingChatSiblings(event: InboxEvent, limit = 20, nowIso = new Date().toISOString()): InboxEvent[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM event_inbox
+         WHERE status = 'pending' AND id <> ? AND source_type = ? AND source_id = ?
+           AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         ORDER BY created_at ASC LIMIT ?`
+      )
+      .all(event.id, event.source_type, event.source_id, nowIso, limit) as unknown as InboxEvent[];
+  }
+
+  /** Atomically take ownership of events (pending -> processing). Returns the ids actually claimed. */
+  claimEvents(ids: string[]): string[] {
+    const claimed: string[] = [];
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE event_inbox SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'`
+    );
+    for (const id of ids) {
+      if (Number(stmt.run(now, id).changes) > 0) claimed.push(id);
+    }
+    return claimed;
   }
 
   // === Runs & Token Ledger ===

@@ -111,6 +111,7 @@ export async function pollCalendarFeeds(
       log.warn(`Calendar poll failed: ${feed.name}`, { failures, error: msg });
       if (failures === 3) {
         db.enqueueOutbox({
+          broadcast: true,
           urgency: 'immediate',
           title: `⚠️ Watchdog 告警：日历源连续失败`,
           body: `日历 **${feed.name}** 已连续 3 次拉取失败。\n错误：\`${msg}\``,

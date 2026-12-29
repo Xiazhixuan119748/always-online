@@ -1,6 +1,6 @@
 import * as lark from '@larksuiteoapi/node-sdk';
 import type { AgentDatabase } from '../db/index.js';
-import type { ChannelAdapter, OutboundMessage } from './types.js';
+import type { ChannelAdapter, OutboundMessage, SendResult } from './types.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('feishu-channel');
@@ -67,6 +67,10 @@ export class FeishuChannel implements ChannelAdapter {
     private readonly db: AgentDatabase,
     private readonly onEventEnqueued: () => void
   ) {}
+
+  isLive(): boolean {
+    return this.isEnabled();
+  }
 
   isEnabled(): boolean {
     return Boolean(this.config.appId && this.config.appSecret);
@@ -139,7 +143,15 @@ export class FeishuChannel implements ChannelAdapter {
             title: text.slice(0, 60),
             content: text,
             sender: senderId,
-            rawMeta: { chatId, messageId, ackMessageId },
+            rawMeta: {
+              chatId,
+              messageId,
+              ackMessageId,
+              // Set when the user replied to / threaded under one of our cards → maps back to its conversation
+              replyToMessageIds: [String(message.parent_id || ''), String(message.root_id || '')].filter(
+                (id) => id && id !== messageId
+              ),
+            },
           });
           this.onEventEnqueued();
         } catch (err) {
@@ -190,7 +202,7 @@ export class FeishuChannel implements ChannelAdapter {
     log.info('Feishu WebSocket Long Connection started');
   }
 
-  async send(message: OutboundMessage): Promise<void> {
+  async send(message: OutboundMessage): Promise<SendResult | void> {
     if (!this.client) {
       console.log(`\n=== [FEISHU FALLBACK] ${message.title} ===\n${message.body}\n`);
       return;
@@ -204,7 +216,8 @@ export class FeishuChannel implements ChannelAdapter {
         path: { message_id: updateMessageId },
         data: { content: cardContent },
       });
-      return;
+      // The "收到，正在处理" ack card becomes the answer card, so its id is the one users reply to
+      return { messageId: updateMessageId };
     }
 
     const targetId = message.chatId || this.config.defaultChatId;
@@ -215,7 +228,7 @@ export class FeishuChannel implements ChannelAdapter {
     }
 
     const receiveIdType = targetId.startsWith('ou_') ? 'open_id' : 'chat_id';
-    await this.client.im.message.create({
+    const created = await this.client.im.message.create({
       params: { receive_id_type: receiveIdType },
       data: {
         receive_id: targetId,
@@ -223,6 +236,8 @@ export class FeishuChannel implements ChannelAdapter {
         content: cardContent,
       },
     });
+    const messageId = created?.data?.message_id;
+    return messageId ? { messageId: String(messageId) } : undefined;
   }
 
   async stop(): Promise<void> {
