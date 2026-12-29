@@ -188,6 +188,27 @@ export class AgentHarness {
   }
 
   private readonly compactingSessions = new Set<string>();
+  private readonly activeAbortControllers = new Map<string, AbortController>();
+
+  /** Abort an in-flight LLM run for a specific session (used for user interrupt preemption). */
+  interruptSession(sessionId = 'main'): boolean {
+    const controller = this.activeAbortControllers.get(sessionId);
+    if (!controller) return false;
+    controller.abort(new Error('USER_INTERRUPTED'));
+    this.activeAbortControllers.delete(sessionId);
+    return true;
+  }
+
+  /** Abort all currently in-flight interactive runs (triggered when user sends /stop or 取消). */
+  interruptAllActiveRuns(): number {
+    let count = 0;
+    for (const [sid, controller] of this.activeAbortControllers.entries()) {
+      controller.abort(new Error('USER_INTERRUPTED'));
+      this.activeAbortControllers.delete(sid);
+      count++;
+    }
+    return count;
+  }
 
   constructor(
     private readonly db: AgentDatabase,
@@ -540,8 +561,56 @@ export class AgentHarness {
       }
     }
 
+    // Fast-path interrupt command: "/stop", "停", "算了", "取消", "别查了"
+    if (/^(?:\/stop|停|停止|算了|取消|别查了|不用了)$/i.test(text)) {
+      const aborted = this.interruptAllActiveRuns();
+      this.db.enqueueOutbox({
+        channel,
+        chatId,
+        sessionId: event.session_id ?? undefined,
+        urgency: 'immediate',
+        title: '⏹️ 已中断任务',
+        body: aborted > 0 ? '已立即停止正在执行的推理任务，随时可以发新指令。' : '当前没有正在执行中的任务，随时可以发新指令。',
+      });
+      this.db.markEventStatus(event.id, 'done');
+      return;
+    }
+
+    // Auto Session Splitting for external IM channels (Feishu / WeChat / Telegram):
+    // supports explicit `/new` / "新开对话" and 2-hour idle-timeout auto rotation
+    let resolvedEvent = event;
+    if (
+      !event.session_id &&
+      (event.source_type === 'feishu_message' ||
+        event.source_type === 'wechat_message' ||
+        event.source_type === 'telegram_message')
+    ) {
+      const channelKey = `${channel}:${chatId || 'default'}`;
+      const isForceNew = /^(?:\/new|新开对话|换个话题|开启新对话)$/i.test(text);
+      const routing = this.db.resolveOrRotateChannelSession(channelKey, {
+        forceNew: isForceNew,
+        titleHint: isForceNew ? undefined : text,
+      });
+      if (routing.rotated && routing.previousSessionId) {
+        this.maybeScheduleBackgroundCompaction(routing.previousSessionId);
+      }
+      if (isForceNew) {
+        this.db.enqueueOutbox({
+          channel,
+          chatId,
+          sessionId: routing.sessionId,
+          urgency: 'immediate',
+          title: '✨ 已开启新对话',
+          body: '已为你切出全新的独立上下文会话（旧话题已自动归档，长期偏好记忆依然保留）。请直接说出新需求！',
+        });
+        this.db.markEventStatus(event.id, 'done');
+        return;
+      }
+      resolvedEvent = { ...event, session_id: routing.sessionId };
+    }
+
     await this.runInteractiveLoop({
-      event,
+      event: resolvedEvent,
       channel,
       chatId,
       userPrompt: text,
@@ -1471,31 +1540,42 @@ export class AgentHarness {
       ].join('\n\n');
 
       const primaryModel = this.router.getModelName('smart');
+      const abortController = new AbortController();
+      this.activeAbortControllers.set(effectiveSessionId, abortController);
       let result;
       try {
-        result = await generateText({
-          model: this.router.getModelByName(primaryModel),
-          system: systemPrompt,
-          messages,
-          tools,
-          maxSteps: 6,
-        });
-      } catch (primaryErr) {
-        const fallbackModel = isTransientUpstreamError(primaryErr)
-          ? this.router.getFallbackModelName(primaryModel)
-          : null;
-        if (!fallbackModel) throw primaryErr;
-        log.warn(
-          `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
-          { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
-        );
-        result = await generateText({
-          model: this.router.getModelByName(fallbackModel),
-          system: systemPrompt,
-          messages,
-          tools,
-          maxSteps: 6,
-        });
+        try {
+          result = await generateText({
+            model: this.router.getModelByName(primaryModel),
+            system: systemPrompt,
+            messages,
+            tools,
+            maxSteps: 6,
+            abortSignal: abortController.signal,
+          });
+        } catch (primaryErr) {
+          if (abortController.signal.aborted) throw primaryErr;
+          const fallbackModel = isTransientUpstreamError(primaryErr)
+            ? this.router.getFallbackModelName(primaryModel)
+            : null;
+          if (!fallbackModel) throw primaryErr;
+          log.warn(
+            `Primary model "${primaryModel}" hit transient upstream error, retrying with fallback "${fallbackModel}"`,
+            { error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr) }
+          );
+          result = await generateText({
+            model: this.router.getModelByName(fallbackModel),
+            system: systemPrompt,
+            messages,
+            tools,
+            maxSteps: 6,
+            abortSignal: abortController.signal,
+          });
+        }
+      } finally {
+        if (this.activeAbortControllers.get(effectiveSessionId) === abortController) {
+          this.activeAbortControllers.delete(effectiveSessionId);
+        }
       }
 
       if (deferredApprovalId) {
@@ -1546,6 +1626,12 @@ export class AgentHarness {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isAborted = /USER_INTERRUPTED|AbortError|aborted/i.test(msg);
+      if (isAborted) {
+        this.db.finishRun(runId, 'completed', { summary: 'Interrupted by user' });
+        this.db.markEventStatus(params.event.id, 'done');
+        return;
+      }
       this.db.finishRun(runId, 'failed', { summary: msg });
       this.db.markEventStatus(params.event.id, 'failed', msg);
       this.db.enqueueOutbox({
