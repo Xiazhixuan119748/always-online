@@ -599,10 +599,40 @@ export class AgentDatabase {
       .all(limit) as unknown as InboxEvent[];
   }
 
+  listInboxEventsBySession(sessionId: string | null, limit = 120): InboxEvent[] {
+    if (!sessionId || sessionId === 'main') {
+      return this.db
+        .prepare(
+          `SELECT * FROM event_inbox
+           WHERE session_id IS NULL OR session_id = '' OR session_id = 'main'
+           ORDER BY created_at DESC LIMIT ?`
+        )
+        .all(limit) as unknown as InboxEvent[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM event_inbox WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`)
+      .all(sessionId, limit) as unknown as InboxEvent[];
+  }
+
   listRecentOutbox(limit = 50): OutboxRow[] {
     return this.db
       .prepare(`SELECT * FROM outbox ORDER BY created_at DESC LIMIT ?`)
       .all(limit) as unknown as OutboxRow[];
+  }
+
+  listOutboxBySession(sessionId: string | null, limit = 120): OutboxRow[] {
+    if (!sessionId || sessionId === 'main') {
+      return this.db
+        .prepare(
+          `SELECT * FROM outbox
+           WHERE session_id IS NULL OR session_id = '' OR session_id = 'main'
+           ORDER BY created_at DESC LIMIT ?`
+        )
+        .all(limit) as unknown as OutboxRow[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM outbox WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`)
+      .all(sessionId, limit) as unknown as OutboxRow[];
   }
 
   listApprovals(limit = 30): PendingApprovalRow[] {

@@ -243,17 +243,16 @@ export class HttpIngestServer {
       if (req.method === 'GET' && pathname === '/api/v1/chat-history') {
         const sessionId = url.searchParams.get('sessionId') || 'main';
         const isMain = sessionId === 'main';
-        const inbox = this.db.listAllInboxEvents(120);
-        const outbox = this.db.listRecentOutbox(120);
+        const inbox = this.db.listInboxEventsBySession(isMain ? null : sessionId, 120);
+        const outbox = this.db.listOutboxBySession(isMain ? null : sessionId, 120);
         const approvals = new Map(this.db.listApprovals(30).map((a) => [a.id, a]));
         const fbMap = this.db.listFeedbackMap();
 
         const userMsgs = inbox
-          .filter(
-            (e) =>
-              ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
-                e.source_type
-              ) && (isMain ? !e.session_id : e.session_id === sessionId)
+          .filter((e) =>
+            ['web_message', 'feishu_message', 'wechat_message', 'telegram_message'].includes(
+              e.source_type
+            )
           )
           .map((e) => ({
             id: `u:${e.id}`,
@@ -267,8 +266,7 @@ export class HttpIngestServer {
           .filter(
             (o) =>
               !o.title.includes('Watchdog') &&
-              !o.card_meta?.includes('"hidden":true') &&
-              (isMain ? !o.session_id : o.session_id === sessionId)
+              !o.card_meta?.includes('"hidden":true')
           )
           .map((o) => {
             const meta = o.card_meta ? (JSON.parse(o.card_meta) as Record<string, unknown>) : {};
