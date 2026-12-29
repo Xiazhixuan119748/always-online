@@ -434,4 +434,85 @@ describe('Always-Online 5 Primitives', () => {
     assert.equal(drillHits[0].level, 1);
     assert.equal(drillHits[0].archived, true);
   });
+
+  it('13. IM message coalescing, 2h idle/manual auto-session splitting, and interrupt detection', () => {
+    db = new AgentDatabase(':memory:');
+
+    // 1. Burst message coalescing
+    db.enqueueEvent({
+      idempotencyKey: 'wx:1',
+      sourceType: 'wechat_message',
+      sourceId: 'wx',
+      title: 'wx',
+      content: '在吗',
+    });
+    db.enqueueEvent({
+      idempotencyKey: 'wx:2',
+      sourceType: 'wechat_message',
+      sourceId: 'wx',
+      title: 'wx',
+      content: '帮我查一下快递',
+    });
+    db.enqueueEvent({
+      idempotencyKey: 'wx:3',
+      sourceType: 'wechat_message',
+      sourceId: 'wx',
+      title: 'wx',
+      content: '顺丰的',
+    });
+    const lead = db.claimNextPendingEvent();
+    assert.equal(lead?.content, '在吗');
+    const coalesced = db.claimQueuedInteractiveMessages('wechat_message', null);
+    assert.equal(coalesced.length, 2);
+    assert.deepEqual(
+      coalesced.map((c) => c.content),
+      ['帮我查一下快递', '顺丰的']
+    );
+    // Queue is now empty after coalescing
+    assert.equal(db.claimNextPendingEvent(), null);
+
+    // 2. Auto session splitting (same within 2h, rotate after 2h idle, rotate on /new)
+    const t0 = Date.now();
+    const s1 = db.resolveOrRotateChannelSession('wechat:u1', {
+      idleMinutes: 120,
+      titleHint: '上午报销',
+      nowMs: t0,
+    });
+    assert.equal(s1.rotated, true);
+
+    const s2 = db.resolveOrRotateChannelSession('wechat:u1', {
+      idleMinutes: 120,
+      titleHint: '继续报销',
+      nowMs: t0 + 10 * 60_000, // 10 minutes later -> same session
+    });
+    assert.equal(s2.rotated, false);
+    assert.equal(s2.sessionId, s1.sessionId);
+
+    const s3 = db.resolveOrRotateChannelSession('wechat:u1', {
+      idleMinutes: 120,
+      titleHint: '下午写代码',
+      nowMs: t0 + 130 * 60_000, // > 120 minutes idle -> auto rotate!
+    });
+    assert.equal(s3.rotated, true);
+    assert.equal(s3.previousSessionId, s1.sessionId);
+    assert.notEqual(s3.sessionId, s1.sessionId);
+
+    const s4 = db.resolveOrRotateChannelSession('wechat:u1', {
+      forceNew: true,
+      nowMs: t0 + 131 * 60_000,
+    });
+    assert.equal(s4.rotated, true);
+    assert.equal(s4.previousSessionId, s3.sessionId);
+
+    // 3. Interrupt command detection
+    assert.equal(db.hasPendingInterruptCommand(), false);
+    db.enqueueEvent({
+      idempotencyKey: 'wx:stop',
+      sourceType: 'wechat_message',
+      sourceId: 'wx',
+      title: 'wx',
+      content: '算了',
+    });
+    assert.equal(db.hasPendingInterruptCommand(), true);
+  });
 });

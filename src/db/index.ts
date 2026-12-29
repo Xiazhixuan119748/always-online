@@ -520,6 +520,57 @@ export class AgentDatabase {
     return Number(res.changes);
   }
 
+  /**
+   * Coalesce any additional queued `pending` interactive messages from the same channel/session
+   * into the current lead event (marks coalesced child events as 'done').
+   */
+  claimQueuedInteractiveMessages(
+    sourceType: EventSourceType,
+    sessionId?: string | null
+  ): InboxEvent[] {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare(
+              `SELECT * FROM event_inbox
+               WHERE status = 'pending' AND source_type = ? AND session_id = ?
+               ORDER BY created_at ASC`
+            )
+            .all(sourceType, sessionId)
+        : this.db
+            .prepare(
+              `SELECT * FROM event_inbox
+               WHERE status = 'pending' AND source_type = ? AND session_id IS NULL
+               ORDER BY created_at ASC`
+            )
+            .all(sourceType)
+    ) as unknown as InboxEvent[];
+
+    if (rows.length === 0) return [];
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE event_inbox SET status = 'done', triage_reason = 'coalesced', updated_at = ? WHERE id = ?`
+    );
+    for (const r of rows) {
+      stmt.run(now, r.id);
+    }
+    return rows;
+  }
+
+  /** Peek the latest pending interactive interrupt command (for AbortController preemption). */
+  hasPendingInterruptCommand(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT content FROM event_inbox
+         WHERE status = 'pending'
+           AND source_type IN ('feishu_message', 'wechat_message', 'telegram_message', 'web_message')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get() as { content: string } | undefined;
+    if (!row) return false;
+    return /^(?:\/stop|停|停止|算了|取消|别查了|不用了)$/i.test(row.content.trim());
+  }
+
   getDigestCandidates(limit = 30): InboxEvent[] {
     return this.db
       .prepare(
@@ -969,6 +1020,70 @@ export class AgentDatabase {
   deleteSession(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Auto session routing for external IM channels (Feishu / WeChat / Telegram):
+   * - Supports explicit `/new` rotation (`forceNew: true`).
+   * - Supports idle-timeout rotation (default 120 minutes) so morning/afternoon/evening
+   *   unrelated topics don't pollute a single endless session.
+   */
+  resolveOrRotateChannelSession(
+    channelKey: string,
+    opts?: {
+      idleMinutes?: number;
+      forceNew?: boolean;
+      titleHint?: string;
+      nowMs?: number;
+    }
+  ): { sessionId: string; rotated: boolean; previousSessionId: string | null } {
+    const configKey = `channel-session:${channelKey}`;
+    const idleMinutes = opts?.idleMinutes ?? Number(process.env.SESSION_IDLE_SPLIT_MINUTES || 120);
+    const nowMs = opts?.nowMs ?? Date.now();
+    const existingCfg = this.listConnectorConfigs().find((c) => c.id === configKey);
+
+    let currentSessionId: string | null = null;
+    if (existingCfg) {
+      try {
+        const parsed = JSON.parse(existingCfg.config_json) as { sessionId?: string };
+        currentSessionId = parsed.sessionId ?? null;
+      } catch {
+        currentSessionId = null;
+      }
+    }
+
+    let shouldRotate = Boolean(opts?.forceNew) || !currentSessionId;
+    if (!shouldRotate && currentSessionId) {
+      const row = this.db
+        .prepare(`SELECT updated_at FROM sessions WHERE id = ?`)
+        .get(currentSessionId) as { updated_at: string } | undefined;
+      if (!row) {
+        shouldRotate = true;
+      } else {
+        const lastMs = Date.parse(row.updated_at);
+        if (Number.isFinite(lastMs) && nowMs - lastMs >= idleMinutes * 60_000) {
+          shouldRotate = true;
+        }
+      }
+    }
+
+    if (shouldRotate) {
+      const title = opts?.titleHint ? opts.titleHint.slice(0, 24) : `${channelKey} 对话`;
+      const created = this.createSession(title);
+      this.upsertConnectorConfig(configKey, { sessionId: created.id });
+      return {
+        sessionId: created.id,
+        rotated: true,
+        previousSessionId: currentSessionId,
+      };
+    }
+
+    this.touchSession(currentSessionId!, opts?.titleHint);
+    return {
+      sessionId: currentSessionId!,
+      rotated: false,
+      previousSessionId: null,
+    };
   }
 
   getSessionSummary(id: string): string {
