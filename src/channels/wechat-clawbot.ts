@@ -13,6 +13,7 @@ export interface WechatClawBotCreds {
   botId: string;
   userId: string;
   baseUrl: string;
+  lastContextToken?: string;
 }
 
 export interface WechatQrResult {
@@ -131,6 +132,7 @@ export class WechatClawBotChannel implements ChannelAdapter {
           botId: parsed.botId || '',
           userId: parsed.userId || '',
           baseUrl: parsed.baseUrl || DEFAULT_BASE_URL,
+          lastContextToken: parsed.lastContextToken,
         };
       }
     } catch {
@@ -147,12 +149,38 @@ export class WechatClawBotChannel implements ChannelAdapter {
     return Boolean(this.creds?.botToken || this.loadSavedCreds()?.botToken);
   }
 
+  private hydrateLastContextToken(creds: WechatClawBotCreds) {
+    if (creds.lastContextToken && creds.userId) {
+      this.lastContextTokens.set(creds.userId, creds.lastContextToken);
+      return;
+    }
+    // Fallback: recover the latest contextToken from event_inbox after restarts
+    try {
+      const recent = this.db.listAllInboxEvents(200);
+      for (const ev of recent) {
+        if (ev.source_type !== 'wechat_message' || !ev.raw_meta) continue;
+        const meta = JSON.parse(ev.raw_meta) as { contextToken?: string; chatId?: string };
+        if (meta.contextToken) {
+          const uid = meta.chatId || ev.sender || creds.userId;
+          if (uid) this.lastContextTokens.set(uid, meta.contextToken);
+          break;
+        }
+      }
+    } catch {
+      // ignore hydration errors
+    }
+  }
+
   activateWithCreds(creds: WechatClawBotCreds) {
     this.creds = creds;
+    this.hydrateLastContextToken(creds);
     if (!this.running) {
       this.running = true;
       void this.pollLoop();
-      log.info('WeChat ClawBot channel activated after QR scan', { userId: creds.userId });
+      log.info('WeChat ClawBot channel activated after QR scan', {
+        userId: creds.userId,
+        hasContextToken: Boolean(this.lastContextTokens.get(creds.userId)),
+      });
     }
   }
 
@@ -208,6 +236,17 @@ export class WechatClawBotChannel implements ChannelAdapter {
           const fromUser = msg.from_user_id || this.creds.userId;
           if (msg.context_token && fromUser) {
             this.lastContextTokens.set(fromUser, msg.context_token);
+            if (this.creds && this.creds.lastContextToken !== msg.context_token) {
+              this.creds.lastContextToken = msg.context_token;
+              try {
+                this.db.upsertConnectorConfig(
+                  'wechat',
+                  this.creds as unknown as Record<string, unknown>
+                );
+              } catch {
+                // ignore persistence error
+              }
+            }
           }
           const textParts = (msg.item_list ?? [])
             .map((it) => it.text_item?.text)
@@ -287,6 +326,28 @@ export class WechatClawBotChannel implements ChannelAdapter {
     if (!res.ok) {
       throw new Error(`WeChat ClawBot sendmessage failed: HTTP ${res.status}`);
     }
+
+    const bodyText = await res.text().catch(() => '');
+    if (bodyText) {
+      try {
+        const parsed = JSON.parse(bodyText) as { ret?: number; errcode?: number; errmsg?: string };
+        const code = parsed.ret ?? parsed.errcode ?? 0;
+        if (code !== 0) {
+          throw new Error(
+            `WeChat ClawBot sendmessage rejected (code=${code}, hasContextToken=${Boolean(contextToken)}): ${parsed.errmsg || bodyText.slice(0, 160)}`
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('WeChat ClawBot sendmessage rejected')) {
+          throw err;
+        }
+      }
+    }
+    log.info('WeChat ClawBot message sent', {
+      toUser,
+      hasContextToken: Boolean(contextToken),
+      title: message.title,
+    });
   }
 
   async stop(): Promise<void> {
