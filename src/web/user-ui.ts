@@ -776,6 +776,13 @@ export const USER_UI_HTML = `<!DOCTYPE html>
       document.body.classList.toggle('sidebar-collapsed');
     }
 
+    let visibleSessionLimit = 25;
+
+    function showMoreSessions() {
+      visibleSessionLimit += 30;
+      renderSessionList();
+    }
+
     function renderSessionList() {
       const mainEl = document.getElementById('sessionMain');
       if (mainEl) mainEl.classList.toggle('active', currentSessionId === 'main');
@@ -785,12 +792,22 @@ export const USER_UI_HTML = `<!DOCTYPE html>
         listEl.innerHTML = '<div style="padding:10px 12px;font-size:12px;color:var(--muted)">暂无独立会话，点上方「新建对话」开始</div>';
         return;
       }
-      listEl.innerHTML = cachedSessions.map(s => \`
+      const activeIdx = cachedSessions.findIndex(s => s.id === currentSessionId);
+      if (activeIdx >= visibleSessionLimit) {
+        visibleSessionLimit = activeIdx + 5;
+      }
+      const shown = cachedSessions.slice(0, visibleSessionLimit);
+      const remaining = cachedSessions.length - shown.length;
+      const itemsHtml = shown.map(s => \`
         <div class="session-item \${s.id === currentSessionId ? 'active' : ''}" onclick="selectSession('\${esc(s.id)}')">
           <span class="session-title" title="\${esc(s.title)}">\${s.origin === 'auto' ? '🔔' : '💬'} \${esc(s.title)}</span>
           <button class="session-del" title="删除会话" onclick="event.stopPropagation(); deleteSession('\${esc(s.id)}')">✕</button>
         </div>
       \`).join('');
+      const moreHtml = remaining > 0
+        ? \`<button type="button" onclick="showMoreSessions()" style="width:100%;margin-top:6px;padding:7px 10px;border-radius:8px;border:1px dashed var(--border);background:transparent;color:var(--muted);font-size:12px;cursor:pointer;transition:background .15s,color .15s" onmouseover="this.style.background='var(--surface-hover)';this.style.color='var(--text)'" onmouseout="this.style.background='transparent';this.style.color='var(--muted)'">显示更多（还有 \${remaining} 条）</button>\`
+        : '';
+      listEl.innerHTML = itemsHtml + moreHtml;
     }
 
     async function loadSessions() {
