@@ -194,7 +194,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
 
       <div class="panel">
-        <h2>🔐 4. Permissions（待审批 Deferred Tool Calls）</h2>
+        <h2>🔐 4. Permissions（待审批 Deferred Tool Calls） <span class="meta" id="approvalCount"></span></h2>
         <div class="list" id="approvalList"></div>
       </div>
 
@@ -220,6 +220,39 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
   <script>
     let currentMemoryFile = 'PROFILE.md';
     let stateCache = null;
+    let outboxVisibleLimit = 25;
+
+    function renderOutbox() {
+      const list = stateCache?.outbox || [];
+      document.getElementById('outboxCount').textContent = list.length + ' 条';
+      if (!list.length) {
+        document.getElementById('outboxList').innerHTML = '<div class="empty">暂无推送</div>';
+        return;
+      }
+      const visible = list.slice(0, outboxVisibleLimit);
+      const remaining = list.length - visible.length;
+      document.getElementById('outboxList').innerHTML = visible.map(o => \`
+        <div class="item">
+          <div class="item-head">
+            <strong>\${esc(o.title)}</strong>
+            <div>
+              <span class="badge">\${esc(o.channel)}</span>
+              <span class="badge \${o.status}">\${o.status}</span>
+            </div>
+          </div>
+          <div class="body-text">\${esc(o.body)}</div>
+          <div class="meta" style="margin-top:4px">\${new Date(o.created_at).toLocaleString('zh-CN')}</div>
+        </div>
+      \`).join('') + (remaining > 0 ? \`
+        <button onclick="showMoreOutbox()" style="width:100%;margin-top:4px;padding:8px;background:#1e293b;border:1px solid #334155;color:#93c5fd;border-radius:8px;cursor:pointer;font-size:12px">
+          显示更多（还有 \${remaining} 条）
+        </button>\` : '');
+    }
+
+    function showMoreOutbox() {
+      outboxVisibleLimit += 30;
+      renderOutbox();
+    }
 
     function showToast(msg) {
       const el = document.getElementById('toast');
@@ -263,21 +296,9 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         </div>
       \`).join('') : '<div class="empty">暂无事件</div>';
 
-      document.getElementById('outboxCount').textContent = data.outbox.length + ' 条';
-      document.getElementById('outboxList').innerHTML = data.outbox.length ? data.outbox.map(o => \`
-        <div class="item">
-          <div class="item-head">
-            <strong>\${esc(o.title)}</strong>
-            <div>
-              <span class="badge">\${esc(o.channel)}</span>
-              <span class="badge \${o.status}">\${o.status}</span>
-            </div>
-          </div>
-          <div class="body-text">\${esc(o.body)}</div>
-          <div class="meta" style="margin-top:4px">\${new Date(o.created_at).toLocaleString('zh-CN')}</div>
-        </div>
-      \`).join('') : '<div class="empty">暂无推送</div>';
+      renderOutbox();
 
+      document.getElementById('approvalCount').textContent = data.approvals.length + ' 条';
       document.getElementById('approvalList').innerHTML = data.approvals.length ? data.approvals.map(a => \`
         <div class="item">
           <div class="item-head">
@@ -285,6 +306,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
             <span class="badge \${a.status}">\${a.status}</span>
           </div>
           <div class="body-text">原因：\${esc(a.reason)}\n参数：\${esc(a.tool_args)}</div>
+          <div class="meta" style="margin-top:4px">发起：\${new Date(a.created_at).toLocaleString('zh-CN')}\${a.resolved_at ? ' · 处理：' + new Date(a.resolved_at).toLocaleString('zh-CN') : ''}</div>
           \${a.status === 'pending' ? \`
             <div class="row">
               <button class="ok" onclick="decideApproval('\${a.id}','approved')">✅ 批准执行</button>
