@@ -834,7 +834,7 @@ export class AgentDatabase {
   }
 
   listSessions(
-    limit = 40
+    limit = 150
   ): Array<{ id: string; title: string; origin: string; created_at: string; updated_at: string }> {
     return this.db
       .prepare(
