@@ -207,7 +207,7 @@ export class HttpIngestServer {
 
       // === Chat Sessions CRUD ===
       if (req.method === 'GET' && pathname === '/api/v1/sessions') {
-        this.sendJson(res, 200, { sessions: this.db.listSessions(40) });
+        this.sendJson(res, 200, { sessions: this.db.listSessions(150) });
         return;
       }
 
